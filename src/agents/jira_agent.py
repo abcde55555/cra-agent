@@ -9,7 +9,7 @@ This agent:
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from src.core.models import JiraTicket, TriagedFinding
 from src.utils.http import describe_error
@@ -58,6 +58,12 @@ class JiraAgent:
     async def create_ticket(self, finding: TriagedFinding) -> JiraTicket:
         """Create a Jira ticket for a single finding.
 
+        Re-running a commit must not file the same finding twice: finding ids
+        are derived from the scanner, vulnerability, file, line and commit, so
+        a re-scan produces identical ids. Each ticket carries a label naming
+        its finding, and an existing ticket for that finding is reused instead
+        of duplicated.
+
         Args:
             finding: The triaged finding to create a ticket for.
 
@@ -76,6 +82,24 @@ class JiraAgent:
         description = self._build_description(finding)
         priority = self._map_severity_to_priority(finding.triage.severity.value)
         labels = self._build_labels(finding)
+
+        existing = await self._find_existing_ticket(finding)
+        if existing:
+            logger.info(
+                "Ticket already exists for this finding, reusing it",
+                key=existing.get("key"),
+                finding_id=finding.id,
+            )
+            key = existing.get("key", "")
+            return JiraTicket(
+                key=key,
+                finding_id=finding.id,
+                title=summary,
+                status=(existing.get("fields", {}).get("status") or {}).get("name", "Open"),
+                url=f"{self.jira_client.base_url}/browse/{key}",
+                priority=priority,
+                labels=labels,
+            )
 
         try:
             # Create the issue
@@ -280,6 +304,40 @@ class JiraAgent:
         }
         return priority_map.get(severity, "Medium")
 
+    @staticmethod
+    def finding_label(finding_id: str) -> str:
+        """Return the label that ties a ticket to its finding.
+
+        Args:
+            finding_id: The finding's id.
+
+        Returns:
+            A label Jira accepts (no whitespace).
+        """
+        return f"cra-finding-{finding_id[:12]}"
+
+    async def _find_existing_ticket(self, finding: TriagedFinding) -> dict[str, Any] | None:
+        """Look for a ticket already filed for this finding.
+
+        Args:
+            finding: The finding to look up.
+
+        Returns:
+            The existing issue, or None when there is none or Jira cannot be
+            searched (in which case creating a ticket is the safer default).
+        """
+        jql = f'project = "{self.project_key}" AND labels = "{self.finding_label(finding.id)}"'
+        try:
+            issues = await self.jira_client.search_issues(jql, max_results=1)
+        except Exception as e:
+            logger.warning(
+                "Could not check for an existing ticket, creating a new one",
+                finding_id=finding.id,
+                error=str(e),
+            )
+            return None
+        return issues[0] if issues else None
+
     def _build_labels(self, finding: TriagedFinding) -> list[str]:
         """Build labels for the ticket.
 
@@ -297,6 +355,8 @@ class JiraAgent:
         labels = list(self.default_labels)
         labels.append(f"severity-{finding.triage.severity.value}")
         labels.append(f"scanner-{finding.scanner}")
+        # Ties the ticket to its finding so a re-run can find it again.
+        labels.append(self.finding_label(finding.id))
 
         if finding.vuln_id:
             label = self._as_label(finding.vuln_id)
