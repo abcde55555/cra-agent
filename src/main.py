@@ -22,6 +22,7 @@ from pathlib import Path
 
 from config.settings import get_settings
 from src.agents.orchestrator import CRAOrchestrator
+from src.analytics.metrics_store import MetricsStore
 from src.core.diff_analyzer import DiffAnalyzer
 from src.core.git_monitor import GitMonitor
 from src.core.github_poller import GitHubPoller
@@ -68,6 +69,7 @@ class CRAAgent:
             base_url=self.settings.openai_base_url if self.settings.llm_provider == "openai" else None,
             temperature=self.settings.llm_temperature,
             max_tokens=self.settings.llm_max_tokens,
+            session_id=self.settings.llm_session_id,
         )
 
         self.jira_client = JiraClient(
@@ -90,6 +92,9 @@ class CRAAgent:
         # Initialize diff analyzer
         self.diff_analyzer = DiffAnalyzer(repo_path=self.settings.git_repo_path)
 
+        # Initialize metrics store (the dashboard's only data source)
+        self.metrics_store = MetricsStore(db_path=Path(self.settings.metrics_db_path))
+
         # Initialize orchestrator
         self.orchestrator = CRAOrchestrator(
             repo_path=self.settings.git_repo_path,
@@ -97,6 +102,11 @@ class CRAAgent:
             jira_client=self.jira_client,
             git_client=self.git_client,
             suppression_store=self.suppression_store,
+            metrics_store=self.metrics_store,
+            jira_project_key=self.settings.jira_project_key,
+            jira_issue_type=self.settings.jira_issue_type,
+            jira_labels=self.settings.jira_label_list,
+            jira_component=self.settings.jira_component,
         )
 
         self._running = False
@@ -266,6 +276,7 @@ class GitHubPollingAgent:
             base_url=self.settings.openai_base_url if self.settings.llm_provider == "openai" else None,
             temperature=self.settings.llm_temperature,
             max_tokens=self.settings.llm_max_tokens,
+            session_id=self.settings.llm_session_id,
         )
 
         # Initialize Jira client

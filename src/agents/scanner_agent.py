@@ -109,9 +109,19 @@ class ScannerAgent:
             try:
                 findings = await scanner.run(file_changes)
 
-                # Set commit hash on all findings
+                # Scanners have no commit hash to work with, so they build
+                # finding IDs from a placeholder and several findings in one
+                # file collide on the same ID. Stamp the real hash here and
+                # rebuild each ID so findings stay distinct.
                 for finding in findings:
                     finding.commit_hash = commit_hash
+                    finding.id = Finding.generate_id(
+                        scanner=finding.scanner,
+                        vuln_id=finding.vuln_id,
+                        file_path=finding.file_path,
+                        line_start=finding.line_start,
+                        commit_hash=commit_hash,
+                    )
 
                 all_findings.extend(findings)
 

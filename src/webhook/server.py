@@ -9,6 +9,8 @@ Provides endpoints for:
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI, HTTPException, Request
@@ -36,6 +38,7 @@ def create_app(
     github_client: GitHubClient | None = None,
     webhook_secret: str = "",
     github_webhook_secret: str = "",
+    verify_jira_signature: bool = False,
     scan_callback: Any = None,
 ) -> FastAPI:
     """Create the FastAPI application.
@@ -48,6 +51,9 @@ def create_app(
         github_client: GitHub API client (optional).
         webhook_secret: Secret for Jira webhook signature validation.
         github_webhook_secret: Secret for GitHub webhook signature validation.
+        verify_jira_signature: Reject Jira webhooks whose signature does not
+            match. Only enable once the Jira webhook is registered to send
+            X-Hub-Signature, since Jira's default webhooks do not sign.
         scan_callback: Async function to call when scan is needed.
 
     Returns:
@@ -104,10 +110,12 @@ def create_app(
         - comment_created
         """
         try:
-            # Validate webhook signature (if secret configured)
-            if webhook_secret:
+            # Validate webhook signature when asked to. Off by default because
+            # a Jira webhook that does not sign its payload would otherwise be
+            # rejected outright.
+            if verify_jira_signature:
                 signature = request.headers.get("X-Hub-Signature", "")
-                if not _validate_signature(request, signature, webhook_secret):
+                if not await _validate_signature(request, signature, webhook_secret):
                     raise HTTPException(status_code=401, detail="Invalid signature")
 
             # Parse webhook payload
@@ -293,17 +301,38 @@ def create_app(
     return app
 
 
-def _validate_signature(request: Request, signature: str, secret: str) -> bool:
-    """Validate webhook signature.
+async def _validate_signature(request: Request, signature: str, secret: str) -> bool:
+    """Validate a Jira webhook signature.
+
+    Jira signs the raw request body with HMAC-SHA256 when a webhook secret is
+    configured, sending the hex digest in X-Hub-Signature as "sha256=<digest>"
+    (a bare digest is accepted too). Verified in constant time, over the raw
+    bytes rather than the parsed payload, so re-serialising cannot change the
+    result.
 
     Args:
-        request: FastAPI request.
-        signature: Signature from header.
+        request: FastAPI request, read for its raw body.
+        signature: X-Hub-Signature header value.
         secret: Webhook secret.
 
     Returns:
-        True if signature is valid.
+        True if the signature matches.
     """
-    # TODO: Implement proper signature validation
-    # For Jira, this would validate the webhook secret
+    if not secret:
+        # Callers only reach here with a secret configured; treat an empty one
+        # as "cannot verify" rather than "verified".
+        logger.warning("Jira webhook secret is empty, rejecting request")
+        return False
+
+    if not signature:
+        logger.warning("Jira webhook request carried no signature")
+        return False
+
+    digest = signature.split("=", 1)[1] if "=" in signature else signature
+    expected = hmac.new(secret.encode(), await request.body(), hashlib.sha256).hexdigest()
+
+    if not hmac.compare_digest(expected, digest.strip().lower()):
+        logger.warning("Jira webhook signature mismatch")
+        return False
+
     return True

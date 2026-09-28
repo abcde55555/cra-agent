@@ -211,8 +211,17 @@ class DependencyScanner(BaseScanner):
             package_version = dep.get("version", "unknown")
             vulns = dep.get("vulns", [])
 
+            # pip-audit lists every advisory twice with byte-identical fields,
+            # so reporting its output verbatim doubles the finding count and
+            # sends each vulnerability through triage and ticketing twice.
+            seen_vuln_ids: set[str] = set()
+
             for vuln in vulns:
                 vuln_id = vuln.get("id", "")
+                if vuln_id in seen_vuln_ids:
+                    continue
+                seen_vuln_ids.add(vuln_id)
+
                 description = vuln.get("description", "")
                 fix_versions = vuln.get("fix_versions", [])
 

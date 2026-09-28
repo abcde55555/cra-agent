@@ -9,8 +9,10 @@ This agent uses LLM to:
 
 from __future__ import annotations
 
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
+from src.core.diff_analyzer import EXTENSION_TO_LANGUAGE
 from src.core.models import Action, ActionType, JiraTicket, TriagedFinding
 from src.utils.logger import get_logger
 
@@ -222,7 +224,7 @@ class FixerAgent:
             line_end=finding.line_end,
             description=finding.description,
             fix_suggestion=finding.triage.fix_suggestion or "Use best practices",
-            language=finding.file_extension.lstrip(".") or "text",
+            language=self._language_for(finding.file_path),
             code_snippet=finding.code_snippet or "# Code not available",
         )
 
@@ -232,6 +234,21 @@ class FixerAgent:
         except Exception as e:
             logger.error("LLM fix generation failed", error=str(e))
             return {}
+
+    def _language_for(self, file_path: str) -> str:
+        """Derive a language name from a file path for the fix prompt.
+
+        Findings carry a file path but no extension field, so this reads the
+        suffix and looks it up in the same map the diff analyzer uses.
+
+        Args:
+            file_path: Path of the file the finding is in.
+
+        Returns:
+            Language name, or "text" when the extension is unknown.
+        """
+        suffix = PurePosixPath(file_path).suffix.lower()
+        return EXTENSION_TO_LANGUAGE.get(suffix, "text")
 
     def _build_pr_description(
         self,

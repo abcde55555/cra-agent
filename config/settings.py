@@ -49,10 +49,12 @@ class Settings(BaseSettings):
     llm_model: str = "gpt-4o"
     llm_temperature: float = 0.1
     llm_max_tokens: int = 4096
+    # Stable per-conversation id for gateways that route and cache by session
+    # (e.g. OpenCode Go, which rejects requests without it). Generated when blank.
+    llm_session_id: str = ""
     openai_api_key: str = ""
     openai_base_url: str = "https://api.openai.com/v1"
     anthropic_api_key: str = ""
-
     # -------------------------------------------------------------------------
     # Jira Integration
     # -------------------------------------------------------------------------
@@ -61,6 +63,11 @@ class Settings(BaseSettings):
     jira_email: str = ""
     jira_api_token: str = ""
     jira_webhook_secret: str = ""
+    # Jira Cloud only sends an HMAC signature (X-Hub-Signature) if the webhook
+    # was registered that way; its default webhooks carry no signature. With
+    # this enabled a Jira webhook that does not sign its payload is rejected
+    # with 401, so leave it off until the Jira webhook is configured to sign.
+    jira_webhook_verify_signature: bool = False
     jira_issue_type: str = "Bug"
     jira_labels: str = "cra-agent,security,vulnerability"
     jira_component: str = "Security"
@@ -88,6 +95,11 @@ class Settings(BaseSettings):
     # Suppression Store
     # -------------------------------------------------------------------------
     suppression_db_path: Path = Path("./data/suppressions.db")
+
+    # -------------------------------------------------------------------------
+    # Metrics Store (the dashboard's data source)
+    # -------------------------------------------------------------------------
+    metrics_db_path: Path = Path("./data/metrics.db")
 
     # -------------------------------------------------------------------------
     # Webhook Server
