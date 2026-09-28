@@ -230,29 +230,53 @@ class LLMClient:
     async def generate_json(self, prompt: str, system_prompt: str | None = None) -> dict[str, Any]:
         """Generate structured JSON output.
 
+        A response that carries no usable JSON is retried: reasoning models
+        occasionally spend the whole token budget before emitting content and
+        return nothing, and that costs the caller an assessment for no reason.
+        Only the empty case is retried — a response that parses as JSON but
+        says the wrong thing is an answer, not a failure.
+
         Args:
             prompt: User prompt requesting JSON.
             system_prompt: Optional system prompt.
 
         Returns:
             Parsed JSON dict.
+
+        Raises:
+            json.JSONDecodeError: When every attempt returns unusable output.
         """
         # Add JSON instruction to prompt
         json_prompt = f"{prompt}\n\nRespond ONLY with valid JSON, no additional text."
 
-        try:
-            response_text = await self.generate(json_prompt, system_prompt)
+        last_error: json.JSONDecodeError | None = None
 
-            # Extract JSON from response
-            json_text = self._extract_json(response_text)
-            return json.loads(json_text)
+        for attempt in range(1, self.max_retries + 1):
+            response_text = ""
+            try:
+                response_text = await self.generate(json_prompt, system_prompt)
+                return json.loads(self._extract_json(response_text))
+            except json.JSONDecodeError as e:
+                last_error = e
+                logger.warning(
+                    "LLM returned unusable JSON, retrying"
+                    if attempt < self.max_retries
+                    else "LLM returned unusable JSON, giving up",
+                    attempt=attempt,
+                    max_attempts=self.max_retries,
+                    response_length=len(response_text),
+                    error=str(e),
+                )
+            except Exception as e:
+                logger.error("LLM JSON generation failed", error=str(e))
+                raise
 
-        except json.JSONDecodeError as e:
-            logger.error("Failed to parse LLM JSON response", error=str(e))
-            raise
-        except Exception as e:
-            logger.error("LLM JSON generation failed", error=str(e))
-            raise
+        logger.error(
+            "LLM produced no usable JSON after every attempt",
+            attempts=self.max_retries,
+            error=str(last_error),
+        )
+        raise last_error if last_error else RuntimeError("no usable JSON")
 
     async def chat(
         self,
