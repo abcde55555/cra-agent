@@ -25,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 from src.analytics.metrics_store import MetricsStore
 from src.analytics.models import ROIMetrics
+from src.dashboard.filters import render_finding_filters, severity_badge
 
 # Page config
 st.set_page_config(
@@ -81,17 +82,6 @@ def ticket_url(key: str | None) -> str:
 
     base = get_settings().jira_base_url.rstrip("/")
     return f"{base}/browse/{key}" if base else ""
-
-
-def severity_badge(severity: str) -> str:
-    """Render a severity as a theme-coloured inline badge."""
-    color = {
-        "critical": "red",
-        "high": "orange",
-        "medium": "yellow",
-        "low": "blue",
-    }.get(severity.lower(), "gray")
-    return f":{color}-badge[{severity.upper()}]"
 
 
 def format_time(value: Any) -> str:
@@ -401,42 +391,35 @@ def render_findings() -> None:
 
     metrics_store = get_metrics_store()
 
-    col1, col2, col3 = st.columns(3)
+    # Every finding is fetched once and filtered in the UI, so the counts above
+    # the list describe the whole set rather than a pre-filtered slice.
+    everything = metrics_store.get_findings(limit=10000)
 
-    with col1:
-        severity_filter = st.selectbox("严重度", ["全部", "critical", "high", "medium", "low", "info"])
-
-    with col2:
-        suppressed_filter = st.selectbox("抑制状态", ["全部", "Active", "Suppressed"])
-
-    with col3:
-        limit = st.slider("结果上限", 10, 200, 50)
-
-    severity = None if severity_filter == "全部" else severity_filter
-    suppressed = None
-    if suppressed_filter == "Active":
-        suppressed = False
-    elif suppressed_filter == "Suppressed":
-        suppressed = True
-
-    findings = metrics_store.get_findings(severity=severity, suppressed=suppressed, limit=limit)
-
-    if not findings:
-        st.info("No findings match the selected filters.")
+    if not everything:
+        st.info("还没有任何记录。跑一次流水线后，检测到的问题会出现在这里。")
         return
+
+    filters = render_finding_filters(everything, key_prefix="findings")
+    findings = filters.apply(everything)[:200]
 
     col1, col2, col3, col4 = st.columns(4)
 
     with col1:
-        st.metric("问题总数", len(findings), border=True)
+        st.metric("匹配问题", len(findings), border=True)
     with col2:
         ticketed = sum(1 for f in findings if f.ticket_key)
-        st.metric("已建工单", ticketed, f"{ticketed / len(findings) * 100:.0f}% 覆盖", delta_color="off", border=True)
+        denom = len(findings) or 1
+        st.metric("已建工单", ticketed, f"{ticketed / denom * 100:.0f}% 覆盖", delta_color="off", border=True)
     with col3:
         fixed = sum(1 for f in findings if f.fix_completed_at)
-        st.metric("已修复", fixed, f"{fixed / len(findings) * 100:.0f}% 覆盖", delta_color="off", border=True)
+        st.metric("已修复", fixed, f"{fixed / denom * 100:.0f}% 覆盖", delta_color="off", border=True)
     with col4:
         suppressed_count = sum(1 for f in findings if f.suppressed)
+
+    if not findings:
+        st.info("当前筛选条件下没有结果，试试放宽「更多筛选」里的条件。")
+        return
+
         st.metric("已抑制", suppressed_count, border=True)
 
     st.markdown("---")
