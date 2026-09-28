@@ -20,7 +20,7 @@ from typing import Any
 import httpx
 import jwt
 
-from src.utils.http import proxy_from_environment
+from src.utils.http import describe_error, proxy_from_environment
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -511,3 +511,87 @@ class GitHubClient:
         ).hexdigest()
 
         return hmac.compare_digest(f"sha256={expected}", signature)
+
+    # -------------------------------------------------------------------------
+    # Repository management
+    # -------------------------------------------------------------------------
+
+    async def list_installation_repositories(self) -> list[dict[str, Any]]:
+        """List repositories this GitHub App installation can reach.
+
+        Returns:
+            Repositories as {"full_name", "private", "default_branch",
+            "description", "language", "pushed_at"}, sorted by name.
+        """
+        try:
+            client = await self.client
+            response = await client.get("/installation/repositories", params={"per_page": 100})
+            response.raise_for_status()
+            return sorted(
+                (
+                    {
+                        "full_name": r.get("full_name", ""),
+                        "private": bool(r.get("private")),
+                        "default_branch": r.get("default_branch", "main"),
+                        "description": r.get("description") or "",
+                        "language": r.get("language") or "",
+                        "pushed_at": r.get("pushed_at") or "",
+                    }
+                    for r in response.json().get("repositories", [])
+                ),
+                key=lambda r: r["full_name"],
+            )
+        except (httpx.HTTPError, KeyError) as e:
+            logger.error("Failed to list installation repositories", error=describe_error(e))
+            return []
+
+    async def list_branches(self, owner: str, repo: str) -> list[str]:
+        """List a repository's branches.
+
+        Args:
+            owner: Repository owner.
+            repo: Repository name.
+
+        Returns:
+            Branch names, or an empty list when the repository is unreachable.
+        """
+        try:
+            client = await self.client
+            response = await client.get(f"/repos/{owner}/{repo}/branches", params={"per_page": 100})
+            response.raise_for_status()
+            return [b.get("name", "") for b in response.json() if b.get("name")]
+        except httpx.HTTPError as e:
+            logger.error("Failed to list branches", repo=f"{owner}/{repo}", error=describe_error(e))
+            return []
+
+    async def open_pull_requests(self, owner: str, repo: str, limit: int = 30) -> list[dict[str, Any]]:
+        """List a repository's open pull requests.
+
+        Args:
+            owner: Repository owner.
+            repo: Repository name.
+            limit: Maximum pull requests to return.
+
+        Returns:
+            Pull requests as {"number", "title", "url", "head", "created_at"}.
+        """
+        try:
+            client = await self.client
+            response = await client.get(
+                f"/repos/{owner}/{repo}/pulls",
+                params={"state": "open", "per_page": limit, "sort": "created", "direction": "desc"},
+            )
+            response.raise_for_status()
+            return [
+                {
+                    "number": p.get("number"),
+                    "title": p.get("title", ""),
+                    "url": p.get("html_url", ""),
+                    "head": (p.get("head") or {}).get("ref", ""),
+                    "created_at": p.get("created_at", ""),
+                }
+                for p in response.json()
+            ]
+        except httpx.HTTPError as e:
+            logger.error("Failed to list pull requests", repo=f"{owner}/{repo}", error=describe_error(e))
+            return []

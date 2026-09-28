@@ -585,3 +585,156 @@ class JiraClient:
         except httpx.HTTPStatusError as e:
             logger.error("Failed to search issues", jql=jql, error=str(e))
             raise
+
+    # -------------------------------------------------------------------------
+    # Projects
+    # -------------------------------------------------------------------------
+
+    async def current_account(self) -> dict[str, str]:
+        """Return the authenticated account.
+
+        Returns:
+            {"account_id", "display_name", "email"}, with empty values when the
+            account cannot be read.
+        """
+        try:
+            response = await self.client.get("/rest/api/3/myself")
+            response.raise_for_status()
+            data = response.json()
+            return {
+                "account_id": data.get("accountId", ""),
+                "display_name": data.get("displayName", ""),
+                "email": data.get("emailAddress", ""),
+            }
+        except httpx.HTTPError as e:
+            logger.error("Failed to read the current Jira account", error=describe_error(e))
+            return {"account_id": "", "display_name": "", "email": ""}
+
+    async def current_account_id(self) -> str:
+        """Return the authenticated account's id.
+
+        Needed as the lead when creating a project, which Jira requires.
+
+        Returns:
+            The account id, or "" when it cannot be determined.
+        """
+        return (await self.current_account()).get("account_id", "")
+
+    async def list_projects(self) -> list[dict[str, Any]]:
+        """List the projects visible to the authenticated account.
+
+        Returns:
+            Projects as {"key", "name", "type"}, sorted by key.
+        """
+        try:
+            response = await self.client.get("/rest/api/3/project/search", params={"maxResults": 100})
+            response.raise_for_status()
+            values = response.json().get("values", [])
+            return sorted(
+                (
+                    {
+                        "key": p.get("key", ""),
+                        "name": p.get("name", ""),
+                        "type": p.get("projectTypeKey", ""),
+                    }
+                    for p in values
+                ),
+                key=lambda p: p["key"],
+            )
+        except httpx.HTTPError as e:
+            logger.error("Failed to list Jira projects", error=describe_error(e))
+            return []
+
+    async def list_issue_types(self, project_key: str) -> list[dict[str, Any]]:
+        """List the issue types a project accepts.
+
+        The names are localised, so the caller has to pick one the site
+        actually uses rather than assuming "Bug".
+
+        Args:
+            project_key: Project key.
+
+        Returns:
+            Issue types as {"id", "name", "subtask"}.
+        """
+        try:
+            response = await self.client.get(f"/rest/api/3/issue/createmeta/{project_key}/issuetypes")
+            response.raise_for_status()
+            return [
+                {
+                    "id": t.get("id", ""),
+                    "name": t.get("name", ""),
+                    "subtask": bool(t.get("subtask")),
+                }
+                for t in response.json().get("issueTypes", [])
+            ]
+        except httpx.HTTPError as e:
+            logger.error("Failed to list issue types", project=project_key, error=describe_error(e))
+            return []
+
+    async def create_project(
+        self,
+        key: str,
+        name: str,
+        template: str = "com.pyxis.greenhopper.jira:gh-simplified-kanban-classic",
+    ) -> dict[str, Any]:
+        """Create a software project.
+
+        Args:
+            key: Project key, e.g. "CRA". Must be unused and uppercase.
+            name: Project name.
+            template: Jira project template id; the default is a simplified
+                kanban board.
+
+        Returns:
+            The created project as {"key", "id", "url"}.
+
+        Raises:
+            httpx.HTTPStatusError: When Jira rejects the request, e.g. because
+                the key is taken or the account may not create projects.
+        """
+        lead = await self.current_account_id()
+        payload: dict[str, Any] = {
+            "key": key,
+            "name": name,
+            "projectTypeKey": "software",
+            "projectTemplateKey": template,
+        }
+        if lead:
+            payload["leadAccountId"] = lead
+
+        response = await self.client.post("/rest/api/3/project", json=payload)
+        if response.status_code >= 400:
+            logger.error(
+                "Failed to create Jira project",
+                key=key,
+                status=response.status_code,
+                error=response.text,
+            )
+        response.raise_for_status()
+
+        data = response.json()
+        logger.info("Created Jira project", key=data.get("key"), name=name)
+        return {
+            "key": data.get("key", key),
+            "id": str(data.get("id", "")),
+            "url": f"{self.base_url}/jira/software/projects/{data.get('key', key)}/boards",
+        }
+
+    async def delete_project(self, key: str) -> bool:
+        """Delete a project.
+
+        Args:
+            key: Project key.
+
+        Returns:
+            True when the project was deleted.
+        """
+        try:
+            response = await self.client.delete(f"/rest/api/3/project/{key}")
+            response.raise_for_status()
+            logger.info("Deleted Jira project", key=key)
+            return True
+        except httpx.HTTPError as e:
+            logger.error("Failed to delete Jira project", key=key, error=describe_error(e))
+            return False

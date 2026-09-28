@@ -525,6 +525,7 @@ def render_sidebar() -> str:
     page = st.sidebar.radio(
         "Navigation",
         [
+            "🎛️ 控制台",
             "📊 Overview",
             "🔍 Scans",
             "⚠️ Findings",
@@ -1689,7 +1690,11 @@ def main() -> None:
 
     page = render_sidebar()
 
-    if page == "📊 Overview":
+    if page == "🎛️ 控制台":
+        from src.dashboard.console import render_console
+
+        render_console()
+    elif page == "📊 Overview":
         render_overview()
     elif page == "🔍 Scans":
         render_scans()
