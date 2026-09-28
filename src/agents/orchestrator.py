@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from langgraph.graph import END, StateGraph
 
@@ -19,18 +20,62 @@ from src.agents.fixer_agent import FixerAgent
 from src.agents.jira_agent import JiraAgent
 from src.agents.scanner_agent import ScannerAgent
 from src.agents.triage_agent import TriageAgent
-from src.core.models import AgentState
+from src.analytics.models import FindingMetrics, ScanMetrics, SeverityDistribution
+from src.core.models import ActionType, AgentState
 from src.scanners.suppression_store import SuppressionStore
 from src.utils.logger import get_logger
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from src.analytics.metrics_store import MetricsStore
     from src.integrations.git_client import GitClient
     from src.integrations.jira_client import JiraClient
     from src.integrations.llm_client import LLMClient
 
 logger = get_logger(__name__)
+
+# JiraAgent returns a ticket with this key instead of raising when creation
+# fails, so it must not be recorded as a real ticket.
+FAILED_TICKET_KEY = "FAILED"
+
+SUPPRESSION_REASON = "Suppressed by matching suppression rule"
+
+
+def _severity_value(value: Any) -> str:
+    """Render a severity as the plain string the metrics store expects.
+
+    State may carry it as a Severity member, a plain string, or nothing at all.
+
+    Args:
+        value: Severity from a finding.
+
+    Returns:
+        Severity value, or an empty string when absent.
+    """
+    return str(getattr(value, "value", value) or "")
+
+
+def _parse_timestamp(value: Any) -> datetime | None:
+    """Coerce a state value into a datetime.
+
+    State carries datetimes as datetime objects (Pydantic model dumps) and as
+    ISO strings (the scan timestamps this module writes), so handle both.
+
+    Args:
+        value: Candidate value.
+
+    Returns:
+        A datetime, or None when the value cannot be interpreted.
+    """
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str) and value:
+        try:
+            return datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    return None
 
 
 class CRAOrchestrator:
@@ -66,6 +111,7 @@ class CRAOrchestrator:
         jira_client: JiraClient,
         git_client: GitClient,
         suppression_store: SuppressionStore,
+        metrics_store: MetricsStore | None = None,
     ) -> None:
         """Initialize the orchestrator.
 
@@ -75,12 +121,16 @@ class CRAOrchestrator:
             jira_client: Jira API client.
             git_client: Git operations client.
             suppression_store: Suppression rules store.
+            metrics_store: Optional metrics store. When given, each run is
+                recorded so the dashboard can display it; without it the
+                dashboard has nothing to read.
         """
         self.repo_path = repo_path
         self.llm_client = llm_client
         self.jira_client = jira_client
         self.git_client = git_client
         self.suppression_store = suppression_store
+        self.metrics_store = metrics_store
 
         # Initialize agents
         self.scanner_agent = ScannerAgent(
@@ -302,6 +352,146 @@ class CRAOrchestrator:
         return "fix"
 
     # -------------------------------------------------------------------------
+    # Metrics persistence
+    # -------------------------------------------------------------------------
+
+    def _severity_distribution(
+        self,
+        raw_findings: list[dict[str, Any]],
+        triaged: dict[str, dict[str, Any]],
+    ) -> SeverityDistribution:
+        """Count findings per severity.
+
+        Prefers the triage verdict where there is one, since triage may
+        reclassify what a scanner reported.
+
+        Args:
+            raw_findings: Raw findings from the scan.
+            triaged: Triaged findings keyed by finding id.
+
+        Returns:
+            Populated severity distribution.
+        """
+        distribution = SeverityDistribution()
+        for finding in raw_findings:
+            effective = triaged.get(finding.get("id", ""), finding)
+            severity = effective.get("severity")
+            name = getattr(severity, "value", severity)
+            if isinstance(name, str) and hasattr(distribution, name):
+                setattr(distribution, name, getattr(distribution, name) + 1)
+        return distribution
+
+    def _record_metrics(self, state: AgentState) -> None:
+        """Persist a completed run so the dashboard can display it.
+
+        The dashboard reads only from the metrics store, so work that is not
+        recorded here is invisible to it however successful the run was.
+        Findings are written before ticket and fix updates because
+        record_finding replaces the whole row.
+
+        Args:
+            state: Final workflow state.
+        """
+        if self.metrics_store is None:
+            return
+
+        try:
+            now = datetime.utcnow()
+            commit_info = state.get("commit_info") or {}
+            raw_findings = state.get("raw_findings") or []
+            filtered_findings = state.get("filtered_findings") or []
+            triaged = {t.get("id"): t for t in (state.get("triaged_findings") or [])}
+            tickets = state.get("jira_tickets") or []
+            actions = state.get("actions") or []
+
+            started_at = _parse_timestamp(state.get("scan_started_at")) or now
+            completed_at = _parse_timestamp(state.get("scan_completed_at")) or now
+
+            kept_ids = {f.get("id") for f in filtered_findings}
+            suppressed_ids = {f.get("id") for f in raw_findings if f.get("id") not in kept_ids}
+
+            scan_id = str(uuid4())
+            self.metrics_store.record_scan(
+                ScanMetrics(
+                    scan_id=scan_id,
+                    commit_hash=commit_info.get("hash", ""),
+                    branch=commit_info.get("branch", ""),
+                    started_at=started_at,
+                    completed_at=completed_at,
+                    duration_seconds=(completed_at - started_at).total_seconds(),
+                    files_scanned=len(state.get("changed_files") or []),
+                    findings_count=len(raw_findings),
+                    suppressed_count=len(suppressed_ids),
+                    severity_distribution=self._severity_distribution(raw_findings, triaged),
+                    scanners_used=sorted({f.get("scanner") for f in raw_findings if f.get("scanner")}),
+                    errors=list(state.get("errors") or []),
+                )
+            )
+
+            for finding in raw_findings:
+                finding_id = finding.get("id")
+                if not finding_id:
+                    continue
+                is_suppressed = finding_id in suppressed_ids
+                effective = triaged.get(finding_id, finding)
+                self.metrics_store.record_finding(
+                    FindingMetrics(
+                        finding_id=finding_id,
+                        vuln_id=finding.get("vuln_id"),
+                        scanner=finding.get("scanner", ""),
+                        severity=_severity_value(effective.get("severity")),
+                        file_path=finding.get("file_path", ""),
+                        detected_at=_parse_timestamp(finding.get("timestamp")) or started_at,
+                        triaged_at=completed_at if finding_id in triaged else None,
+                        suppressed=is_suppressed,
+                        suppression_reason=SUPPRESSION_REASON if is_suppressed else None,
+                    ),
+                    scan_id=scan_id,
+                )
+
+            recorded_tickets = 0
+            for ticket in tickets:
+                key = ticket.get("key", "")
+                if not key or key == FAILED_TICKET_KEY or not ticket.get("finding_id"):
+                    continue
+                self.metrics_store.update_finding_ticket(
+                    finding_id=ticket["finding_id"],
+                    ticket_key=key,
+                    ticket_created_at=_parse_timestamp(ticket.get("created_at")) or now,
+                )
+                recorded_tickets += 1
+
+            recorded_fixes = 0
+            for action in actions:
+                if action.get("action_type") != ActionType.FIX.value:
+                    continue
+                details = action.get("details") or {}
+                finding_id = details.get("finding_id")
+                if not finding_id:
+                    continue
+                when = _parse_timestamp(action.get("timestamp")) or now
+                self.metrics_store.update_finding_fix(
+                    finding_id=finding_id,
+                    fix_started_at=when,
+                    fix_completed_at=when if action.get("success") else None,
+                    pr_url=details.get("pr_url"),
+                )
+                recorded_fixes += 1
+
+            logger.info(
+                "Recorded run in metrics store",
+                scan_id=scan_id,
+                findings=len(raw_findings),
+                suppressed=len(suppressed_ids),
+                tickets=recorded_tickets,
+                fixes=recorded_fixes,
+            )
+
+        except Exception as e:
+            # Reporting must never fail a run that already did its work.
+            logger.error("Failed to record metrics", error=str(e))
+
+    # -------------------------------------------------------------------------
     # Public API
     # -------------------------------------------------------------------------
 
@@ -337,6 +527,10 @@ class CRAOrchestrator:
 
         # Run the graph
         final_state = await self.graph.ainvoke(initial_state)
+
+        # Record the run for the dashboard. Done here rather than in a node so
+        # it happens exactly once no matter which branch the graph ended on.
+        self._record_metrics(final_state)
 
         logger.info(
             "CRA workflow completed",
