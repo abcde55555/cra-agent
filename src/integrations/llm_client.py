@@ -13,11 +13,32 @@ Provides unified interface for:
 from __future__ import annotations
 
 import json
+import ssl
 from typing import Any, Literal
+from uuid import uuid4
+
+import httpx
 
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+# Some OpenAI-compatible gateways route and cache per conversation, and reject
+# requests that arrive without a session identifier. OpenCode Go is one: it
+# answers 400 MissingSessionID until the header is present, which otherwise
+# looks like a broken model or a bad API key.
+SESSION_HEADER = "x-opencode-session"
+GATEWAYS_REQUIRING_SESSION = ("opencode.ai",)
+
+# Failures worth retrying: the connection broke, not the request. Provider
+# errors such as a 400 or an invalid payload are deliberately absent — repeating
+# those just wastes time.
+RETRYABLE_ERRORS: tuple[type[BaseException], ...] = (
+    httpx.TransportError,
+    ssl.SSLError,
+    ConnectionError,
+    TimeoutError,
+)
 
 
 class LLMClient:
@@ -35,6 +56,9 @@ class LLMClient:
         base_url: str | None = None,
         temperature: float = 0.1,
         max_tokens: int = 4096,
+        session_id: str = "",
+        extra_headers: dict[str, str] | None = None,
+        max_retries: int = 3,
     ) -> None:
         """Initialize the LLM client.
 
@@ -45,6 +69,11 @@ class LLMClient:
             base_url: Custom API base URL (optional).
             temperature: Sampling temperature.
             max_tokens: Maximum tokens to generate.
+            session_id: Stable identifier for this conversation, sent to
+                gateways that require one. Generated when empty.
+            extra_headers: Additional HTTP headers for every request.
+            max_retries: Attempts per request before giving up, for transient
+                transport failures only.
         """
         self.provider = provider
         self.model = model
@@ -52,10 +81,44 @@ class LLMClient:
         self.base_url = base_url
         self.temperature = temperature
         self.max_tokens = max_tokens
+        self.max_retries = max_retries
+
+        # A session id only has to stay stable for the life of one conversation
+        # so the gateway can route and cache consistently — one id per client
+        # instance is exactly that scope.
+        self.session_id = session_id or f"cra-agent-{uuid4().hex}"
+        self.extra_headers = self._build_headers(extra_headers)
 
         self._client: Any = None
 
         logger.info("LLM client initialized", provider=provider, model=model)
+
+    def _build_headers(self, extra_headers: dict[str, str] | None) -> dict[str, str]:
+        """Assemble the headers sent with every request.
+
+        Adds the conversation session id when the configured base URL is a
+        gateway that requires one, unless the caller already supplied it.
+
+        Args:
+            extra_headers: Caller-provided headers, which always win.
+
+        Returns:
+            Headers to pass to the provider client.
+        """
+        headers = dict(extra_headers or {})
+
+        requires_session = bool(self.base_url) and any(
+            gateway in self.base_url for gateway in GATEWAYS_REQUIRING_SESSION
+        )
+        if requires_session and SESSION_HEADER not in headers:
+            headers[SESSION_HEADER] = self.session_id
+            logger.info(
+                "Sending conversation session id",
+                header=SESSION_HEADER,
+                session_id=self.session_id,
+            )
+
+        return headers
 
     def _get_openai_client(self) -> Any:
         """Get or create OpenAI client."""
@@ -69,6 +132,7 @@ class LLMClient:
                     base_url=self.base_url,
                     temperature=self.temperature,
                     max_tokens=self.max_tokens,
+                    default_headers=self.extra_headers or None,
                 )
             except ImportError:
                 logger.error("langchain_openai not installed")
@@ -101,6 +165,43 @@ class LLMClient:
         else:
             raise ValueError(f"Unsupported provider: {self.provider}")
 
+    async def _invoke_with_retry(self, messages: list[Any]) -> Any:
+        """Invoke the provider, retrying transient transport failures.
+
+        Gateways drop connections mid-request often enough that a single
+        attempt loses a whole finding's assessment. Only network-level
+        failures are retried — a rejected request or an invalid response is
+        returned to the caller immediately, since repeating it cannot help.
+
+        Args:
+            messages: LangChain messages to send.
+
+        Returns:
+            The provider response.
+
+        Raises:
+            Exception: The last failure, if every attempt fails.
+        """
+        from tenacity import AsyncRetrying, retry_if_exception_type, stop_after_attempt, wait_exponential
+
+        client = self._get_client()
+
+        async for attempt in AsyncRetrying(
+            stop=stop_after_attempt(self.max_retries),
+            wait=wait_exponential(multiplier=1, min=2, max=30),
+            retry=retry_if_exception_type(RETRYABLE_ERRORS),
+            reraise=True,
+            before_sleep=lambda info: logger.warning(
+                "Retrying LLM request",
+                attempt=info.attempt_number,
+                error=str(info.outcome.exception()) if info.outcome else "",
+            ),
+        ):
+            with attempt:
+                return await client.ainvoke(messages)
+
+        raise RuntimeError("unreachable: AsyncRetrying either returns or raises")
+
     async def generate(self, prompt: str, system_prompt: str | None = None) -> str:
         """Generate text from a prompt.
 
@@ -114,14 +215,12 @@ class LLMClient:
         try:
             from langchain_core.messages import HumanMessage, SystemMessage
 
-            client = self._get_client()
-
-            messages = []
+            messages: list[Any] = []
             if system_prompt:
                 messages.append(SystemMessage(content=system_prompt))
             messages.append(HumanMessage(content=prompt))
 
-            response = await client.ainvoke(messages)
+            response = await self._invoke_with_retry(messages)
             return response.content
 
         except Exception as e:
