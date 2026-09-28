@@ -17,6 +17,8 @@ from typing import Any
 import streamlit as st
 
 from src.core.watchlist import MonitoredRepo, Watchlist
+from src.dashboard.filters import render_finding_filters
+from src.dashboard.filters import severity_badge as severity_text
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -25,20 +27,6 @@ logger = get_logger(__name__)
 SCANNER_CHOICES = ("dependency", "sast", "secrets")
 
 SEVERITY_ORDER = ("critical", "high", "medium", "low", "info")
-# Streamlit markdown colors, which follow the theme in both light and dark.
-SEVERITY_COLOR = {
-    "critical": "red",
-    "high": "orange",
-    "medium": "yellow",
-    "low": "blue",
-    "info": "gray",
-}
-
-
-def severity_text(severity: str) -> str:
-    """Render a severity as a theme-colored label."""
-    color = SEVERITY_COLOR.get(severity, "gray")
-    return f":{color}-badge[{severity}]"
 
 
 # =============================================================================
@@ -444,36 +432,10 @@ def _render_results() -> None:
 
     st.markdown("---")
 
-    severity_filter = st.multiselect(
-        "严重度",
-        list(SEVERITY_ORDER),
-        default=list(SEVERITY_ORDER),
-        key="console_sev",
-    )
-    status_filter = st.radio(
-        "状态",
-        ["全部", "已建工单", "已修复", "待处理", "已抑制"],
-        horizontal=True,
-        key="console_status",
-    )
+    filters = render_finding_filters(findings, key_prefix="console")
+    rows = filters.apply(findings)[:200]
 
-    def matches(row: Any) -> bool:
-        if row.severity not in severity_filter:
-            return False
-        if status_filter == "已建工单":
-            return bool(row.ticket_key)
-        if status_filter == "已修复":
-            return bool(row.fix_completed_at)
-        if status_filter == "待处理":
-            return not row.ticket_key and not row.suppressed
-        if status_filter == "已抑制":
-            return bool(row.suppressed)
-        return True
-
-    rows = [f for f in findings if matches(f)]
-    rows.sort(key=lambda f: SEVERITY_ORDER.index(f.severity) if f.severity in SEVERITY_ORDER else 99)
-
-    st.markdown(f"#### 问题清单（{len(rows)} 条）")
+    st.markdown("#### 问题清单")
 
     if not rows:
         st.info("当前筛选条件下没有结果。")
