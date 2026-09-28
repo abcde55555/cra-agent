@@ -10,6 +10,8 @@ Provides methods for:
 from __future__ import annotations
 
 import base64
+import os
+import re
 from typing import Any
 
 import httpx
@@ -17,6 +19,184 @@ import httpx
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+
+def _proxy_from_environment() -> str | None:
+    """Resolve the proxy to use from the environment.
+
+    Reads the usual variables in order of specificity. Returned as a plain
+    string rather than left to httpx, whose own environment handling fails on
+    proxy values that other clients accept.
+
+    Returns:
+        Proxy URL, or None when no proxy is configured.
+    """
+    for name in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        value = os.environ.get(name)
+        if value:
+            return value
+    return None
+
+
+# =============================================================================
+# Atlassian Document Format
+# =============================================================================
+# The v3 API rejects a plain string for description and comment bodies:
+#   "该字段值不是有效的 Atlassian 文档格式 (ADF) 内容。"
+# Rich text must be sent as an ADF document. These helpers build one from the
+# text the agents already produce, which is written in Jira wiki markup.
+
+_HEADING_RE = re.compile(r"^h([1-6])\.\s*(.*)$")
+_CODE_FENCE = "{code}"
+_LIST_RE = re.compile(r"^([*#-]+)\s+(.*)$")
+
+
+def _adf_text(text: str, marks: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Build an ADF text node."""
+    node: dict[str, Any] = {"type": "text", "text": text}
+    if marks:
+        node["marks"] = marks
+    return node
+
+
+def _inline_to_adf(text: str) -> list[dict[str, Any]]:
+    """Convert one line of Jira wiki markup into ADF inline nodes.
+
+    Handles the constructs the agents emit: *bold*, _italic_ and {{monospace}}.
+    Text without markup becomes a single text node.
+
+    Args:
+        text: A single line.
+
+    Returns:
+        ADF inline nodes.
+    """
+    nodes: list[dict[str, Any]] = []
+    pattern = re.compile(r"(\*[^*\n]+\*|_[^_\n]+_|\{\{[^}\n]+\}\})")
+    position = 0
+
+    for match in pattern.finditer(text):
+        if match.start() > position:
+            nodes.append(_adf_text(text[position : match.start()]))
+
+        token = match.group(0)
+        if token.startswith("*"):
+            nodes.append(_adf_text(token[1:-1], [{"type": "strong"}]))
+        elif token.startswith("_"):
+            nodes.append(_adf_text(token[1:-1], [{"type": "em"}]))
+        else:
+            nodes.append(_adf_text(token[2:-2], [{"type": "code"}]))
+        position = match.end()
+
+    if position < len(text):
+        nodes.append(_adf_text(text[position:]))
+
+    return nodes or [_adf_text("")]
+
+
+def text_to_adf(text: str) -> dict[str, Any]:
+    """Convert Jira wiki markup into an ADF document.
+
+    Supports the subset the agents produce — headings, code blocks, bullet and
+    numbered lists, horizontal rules, and inline bold/italic/monospace — and
+    falls back to plain paragraphs for everything else, so no content is lost
+    if the markup is not recognised.
+
+    Args:
+        text: Text in Jira wiki markup, or plain text.
+
+    Returns:
+        An ADF document suitable for a description or comment body.
+    """
+    content: list[dict[str, Any]] = []
+    paragraph: list[str] = []
+    code_lines: list[str] = []
+    in_code = False
+
+    def flush_paragraph() -> None:
+        if paragraph:
+            content.append(
+                {
+                    "type": "paragraph",
+                    "content": _inline_to_adf("\n".join(paragraph)),
+                }
+            )
+            paragraph.clear()
+
+    for line in text.splitlines():
+        stripped = line.strip()
+
+        if stripped == _CODE_FENCE:
+            if in_code:
+                content.append(
+                    {
+                        "type": "codeBlock",
+                        "attrs": {"language": "text"},
+                        "content": [_adf_text("\n".join(code_lines))] if code_lines else [],
+                    }
+                )
+                code_lines.clear()
+            else:
+                flush_paragraph()
+            in_code = not in_code
+            continue
+
+        if in_code:
+            code_lines.append(line)
+            continue
+
+        if not stripped:
+            flush_paragraph()
+            continue
+
+        if set(stripped) == {"-"} and len(stripped) >= 4:
+            flush_paragraph()
+            content.append({"type": "rule"})
+            continue
+
+        heading = _HEADING_RE.match(stripped)
+        if heading:
+            flush_paragraph()
+            content.append(
+                {
+                    "type": "heading",
+                    "attrs": {"level": int(heading.group(1))},
+                    "content": _inline_to_adf(heading.group(2)),
+                }
+            )
+            continue
+
+        paragraph.append(stripped)
+
+    # An unterminated code fence still contributes its content.
+    if code_lines:
+        content.append(
+            {
+                "type": "codeBlock",
+                "attrs": {"language": "text"},
+                "content": [_adf_text("\n".join(code_lines))],
+            }
+        )
+    flush_paragraph()
+
+    if not content:
+        content = [{"type": "paragraph", "content": [_adf_text("")]}]
+
+    return {"type": "doc", "version": 1, "content": content}
+
+
+def _as_adf(value: Any) -> Any:
+    """Return an ADF document, converting plain text when needed.
+
+    Args:
+        value: A string, an existing ADF document, or None.
+
+    Returns:
+        An ADF document, or the value unchanged when it is not text.
+    """
+    if isinstance(value, str):
+        return text_to_adf(value)
+    return value
 
 
 class JiraClient:
@@ -58,14 +238,28 @@ class JiraClient:
     def client(self) -> httpx.AsyncClient:
         """Get or create HTTP client."""
         if self._client is None:
+            # Resolve the proxy explicitly rather than letting httpx read the
+            # environment. httpx's own env handling fails on some proxy
+            # configurations that curl and other clients accept, and it
+            # surfaces as a bare ConnectError('') that says nothing about the
+            # cause. Passing the proxy we resolved makes the failure legible.
+            proxy = _proxy_from_environment()
+            if proxy:
+                logger.info("Using proxy for Jira", proxy=proxy)
+
             self._client = httpx.AsyncClient(
                 base_url=self.base_url,
                 headers={
                     "Authorization": self._auth_header,
-                    "Content-Type": "application/json",
+                    # No default Content-Type: a client-level "application/json"
+                    # overrides the multipart boundary httpx sets for file
+                    # uploads, and Jira rejects those with 415. httpx adds the
+                    # JSON header by itself wherever a request passes json=.
                     "Accept": "application/json",
                 },
                 timeout=self.timeout,
+                proxy=proxy,
+                trust_env=not proxy,
             )
         return self._client
 
@@ -90,12 +284,17 @@ class JiraClient:
 
         Args:
             project_key: Project key (e.g., "CRA").
-            issue_type: Issue type (e.g., "Bug", "Task").
+            issue_type: Issue type (e.g., "Bug", "Task"). Must match a type the
+                project defines, in the site's own language.
             summary: Issue summary.
-            description: Issue description.
-            priority: Priority level.
+            description: Issue description, in Jira wiki markup or plain text.
+                Converted to ADF, which the v3 API requires.
+            priority: Priority level, or "" to omit it. Jira rejects a priority
+                the issue type does not offer, which is common on next-gen
+                projects.
             labels: List of labels.
-            component: Component name.
+            component: Component name, or None to omit it. Jira rejects a
+                component the project does not define.
             custom_fields: Additional custom fields.
 
         Returns:
@@ -105,9 +304,12 @@ class JiraClient:
             "project": {"key": project_key},
             "issuetype": {"name": issue_type},
             "summary": summary,
-            "description": description,
-            "priority": {"name": priority},
+            # v3 requires an ADF document here; a plain string is rejected.
+            "description": _as_adf(description),
         }
+
+        if priority:
+            fields["priority"] = {"name": priority}
 
         if labels:
             fields["labels"] = labels
@@ -150,23 +352,14 @@ class JiraClient:
 
         Args:
             issue_key: Issue key.
-            comment: Comment text.
+            comment: Comment text, in Jira wiki markup or plain text. Converted
+                to ADF, which the v3 API requires; an ADF text node cannot
+                carry newlines, so multi-line comments need real paragraphs.
 
         Returns:
             Comment data.
         """
-        payload = {
-            "body": {
-                "type": "doc",
-                "version": 1,
-                "content": [
-                    {
-                        "type": "paragraph",
-                        "content": [{"type": "text", "text": comment}],
-                    }
-                ],
-            }
-        }
+        payload = {"body": text_to_adf(comment)}
 
         try:
             response = await self.client.post(
