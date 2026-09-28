@@ -63,6 +63,11 @@ class Settings(BaseSettings):
     jira_email: str = ""
     jira_api_token: str = ""
     jira_webhook_secret: str = ""
+    # Jira Cloud only sends an HMAC signature (X-Hub-Signature) if the webhook
+    # was registered that way; its default webhooks carry no signature. With
+    # this enabled a Jira webhook that does not sign its payload is rejected
+    # with 401, so leave it off until the Jira webhook is configured to sign.
+    jira_webhook_verify_signature: bool = False
     jira_issue_type: str = "Bug"
     jira_labels: str = "cra-agent,security,vulnerability"
     jira_component: str = "Security"
