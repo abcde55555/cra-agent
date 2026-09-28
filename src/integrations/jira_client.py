@@ -312,7 +312,16 @@ class JiraClient:
             fields["priority"] = {"name": priority}
 
         if labels:
-            fields["labels"] = labels
+            # Jira rejects a label containing whitespace, which also fails the
+            # whole ticket. Drop those rather than lose the issue over a label.
+            usable = [label for label in labels if label and not any(c.isspace() for c in label)]
+            if len(usable) != len(labels):
+                logger.warning(
+                    "Dropped labels Jira cannot accept",
+                    dropped=[label for label in labels if label not in usable],
+                )
+            if usable:
+                fields["labels"] = usable
 
         if component:
             fields["components"] = [{"name": component}]

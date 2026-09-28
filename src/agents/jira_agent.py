@@ -278,6 +278,11 @@ class JiraAgent:
     def _build_labels(self, finding: TriagedFinding) -> list[str]:
         """Build labels for the ticket.
 
+        Jira rejects a label containing whitespace, so a vuln_id is only used
+        verbatim when it already is a bare identifier. Otherwise the leading
+        identifier is kept (a CWE id, say) and the rest of the description is
+        dropped — it is already in the ticket description.
+
         Args:
             finding: The finding.
 
@@ -289,7 +294,9 @@ class JiraAgent:
         labels.append(f"scanner-{finding.scanner}")
 
         if finding.vuln_id:
-            labels.append(finding.vuln_id.lower())
+            label = self._as_label(finding.vuln_id)
+            if label:
+                labels.append(label)
 
         # Add CRA mapping labels
         for cra in finding.cra_mapping:
@@ -297,6 +304,27 @@ class JiraAgent:
                 labels.append(f"cra-{cra}")
 
         return labels
+
+    @staticmethod
+    def _as_label(value: str) -> str:
+        """Turn a vulnerability identifier into a usable Jira label.
+
+        Args:
+            value: Raw identifier, e.g. "CVE-2024-1234" or a CWE description.
+
+        Returns:
+            A label, or "" when nothing usable remains.
+        """
+        cleaned = value.strip().lower()
+
+        if not any(char.isspace() for char in cleaned):
+            return cleaned
+
+        # A description rather than an identifier: keep the leading token,
+        # which is the identifier part for the shape the scanners emit
+        # ("CWE-78: Improper Neutralization of ...").
+        head = cleaned.split(":", 1)[0].strip()
+        return head if head and not any(char.isspace() for char in head) else ""
 
     async def _attach_evidence(self, ticket_key: str, finding: TriagedFinding) -> None:
         """Attach scan evidence to a ticket.
