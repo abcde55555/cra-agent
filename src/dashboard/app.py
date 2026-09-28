@@ -1069,7 +1069,6 @@ def render_euvd() -> None:
     st.markdown("---")
     st.markdown("### 🔴 Today's Top 10 EUVD Vulnerabilities")
 
-    today = datetime.now().strftime("%Y-%m-%d")
     top10 = TOP_EUVD_SAMPLE
     crit_count = sum(1 for v in top10 if v["severity"] == "critical")
     high_count = sum(1 for v in top10 if v["severity"] == "high")
@@ -1106,9 +1105,27 @@ def render_euvd() -> None:
         cvss_color = "#dc2626" if cvss >= 9.0 else "#ea580c" if cvss >= 7.0 else "#d97706"
         exploited_badge = ""
         if vuln["exploited"]:
-            exploited_badge = '<span style="background:#dc2626;color:#fff;padding:2px 8px;border-radius:4px;font-size:0.7rem;font-weight:700;margin-left:8px;">⚠️ ACTIVELY EXPLOITED</span>'
-        
-        html = f'<div class="vuln-highlight"><div class="vuln-title"><span style="color: #fca5a5;">#{i}</span> <span class="vuln-severity {vuln["severity"]}">{vuln["severity"].upper()}</span> <span>{vuln["cve"]}</span> <span style="background:{cvss_color};color:#fff;padding:2px 8px;border-radius:4px;font-size:0.75rem;font-weight:700;">CVSS {cvss}</span> {exploited_badge}</div><div style="margin-top: 6px; font-weight: 600;">{vuln["title"]}</div><div class="vuln-file">📦 {vuln["product"]} ({vuln["vendor"]}) · 📅 {vuln["published"]} · {vuln["cwe"]}</div></div>'
+            exploited_badge = (
+                '<span style="background:#dc2626;color:#fff;padding:2px 8px;'
+                'border-radius:4px;font-size:0.7rem;font-weight:700;margin-left:8px;">'
+                "⚠️ ACTIVELY EXPLOITED</span>"
+            )
+
+        html = (
+            f'<div class="vuln-highlight">'
+            f'<div class="vuln-title">'
+            f'<span style="color: #fca5a5;">#{i}</span> '
+            f'<span class="vuln-severity {vuln["severity"]}">'
+            f"{vuln['severity'].upper()}</span> "
+            f"<span>{vuln['cve']}</span> "
+            f'<span style="background:{cvss_color};color:#fff;padding:2px 8px;'
+            f'border-radius:4px;font-size:0.75rem;font-weight:700;">'
+            f"CVSS {cvss}</span> {exploited_badge}"
+            f"</div>"
+            f'<div style="margin-top: 6px; font-weight: 600;">{vuln["title"]}</div>'
+            f'<div class="vuln-file">📦 {vuln["product"]} ({vuln["vendor"]}) · '
+            f"📅 {vuln['published']} · {vuln['cwe']}</div></div>"
+        )
         st.markdown(html, unsafe_allow_html=True)
 
     st.markdown("---")
