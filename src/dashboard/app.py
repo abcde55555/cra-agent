@@ -24,7 +24,6 @@ import streamlit as st
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 from src.analytics.metrics_store import MetricsStore
-from src.analytics.models import ROIMetrics
 from src.dashboard.filters import render_finding_filters, severity_badge
 
 # Page config
@@ -46,7 +45,6 @@ PAGES: list[tuple[str, str, str]] = [
     (":material/bug_report:", "漏洞发现", "findings"),
     (":material/public:", "EUVD 同步", "euvd"),
     (":material/code:", "GitHub", "github"),
-    (":material/savings:", "ROI 与指标", "roi"),
     (":material/settings:", "设置", "settings"),
 ]
 
@@ -536,128 +534,6 @@ def render_euvd() -> None:
     )
 
 
-def render_roi() -> None:
-    """Render premium ROI & Metrics page."""
-    st.title("ROI 与指标")
-    st.caption("Track return on investment and agent performance")
-
-    metrics_store = get_metrics_store()
-
-    end_date = datetime.now()
-    start_date = end_date - timedelta(days=30)
-
-    agent_metrics = metrics_store.get_agent_metrics(start_date, end_date)
-
-    st.markdown("### ROI 计算器")
-    col1, col2, col3 = st.columns(3)
-
-    with col1:
-        llm_cost = st.number_input(
-            "LLM API Cost (USD)",
-            min_value=0.0,
-            value=50.0,
-            step=10.0,
-            help="Total LLM API costs for the period",
-        )
-
-    with col2:
-        compute_cost = st.number_input(
-            "Compute Cost (USD)",
-            min_value=0.0,
-            value=20.0,
-            step=5.0,
-            help="Infrastructure/compute costs",
-        )
-
-    with col3:
-        hourly_rate = st.number_input(
-            "Engineer Hourly Rate (USD)",
-            min_value=50.0,
-            value=100.0,
-            step=10.0,
-            help="Average security engineer hourly rate",
-        )
-
-    roi = ROIMetrics.calculate(
-        agent_metrics=agent_metrics,
-        llm_cost=llm_cost,
-        compute_cost=compute_cost,
-        hourly_rate=hourly_rate,
-    )
-
-    st.markdown("---")
-    st.markdown("### ROI 结果")
-
-    col1, col2, col3, col4 = st.columns(4)
-
-    with col1:
-        st.metric("总价值", f"${roi.total_value_usd:,.0f}", border=True)
-    with col2:
-        st.metric("总成本", f"${roi.total_operational_cost:,.0f}", border=True)
-    with col3:
-        st.metric("ROI", f"{roi.roi_percentage:.0f}%", border=True)
-    with col4:
-        st.metric("节省工时", f"{roi.total_time_saved_hours:.1f}h", border=True)
-
-    st.markdown("---")
-    st.markdown("### 有效性分解")
-
-    breakdown = [
-        ("检测", roi.detection_effectiveness, "发现的问题占扫描规模的比例"),
-        ("评估", roi.triage_effectiveness, "完成 AI 定级的问题占比"),
-        ("修复", roi.fix_effectiveness, "尝试修复中成功的比例"),
-        ("综合", roi.overall_effectiveness, "以上三项的平均"),
-    ]
-    for col, (label, value, help_text) in zip(st.columns(4), breakdown, strict=True):
-        with col:
-            st.metric(label, f"{value * 100:.0f}%", border=True, help=help_text)
-            st.progress(min(1.0, max(0.0, value)))
-
-    st.markdown("---")
-    st.markdown("### 节省工时")
-
-    bar_chart(
-        {
-            "人工评估": roi.manual_triage_time_hours,
-            "人工建单": roi.manual_ticket_creation_hours,
-            "人工修复": roi.manual_fix_time_hours,
-        },
-        height=170,
-    )
-
-    st.markdown("### 价值构成")
-    with st.container(border=True):
-        st.markdown(f"**节省工时价值**　${roi.time_savings_value_usd:,.2f}")
-        st.markdown(f"**风险规避价值**　${roi.breach_cost_avoided_usd:,.2f}")
-        st.markdown(f"**合计**　${roi.total_value_usd:,.2f}")
-
-    st.markdown("---")
-    st.markdown("### ROI 历史")
-
-    roi_history = metrics_store.get_roi_history(limit=12)
-
-    if roi_history:
-        history_data = []
-        for record in roi_history:
-            history_data.append(
-                {
-                    "Period": record["period_end"][:10],
-                    "ROI %": record["roi_percentage"],
-                    "Value ($)": record["total_value"],
-                    "Time Saved (hrs)": record["time_saved_hours"],
-                    "Effectiveness": record["effectiveness"] * 100,
-                }
-            )
-        st.dataframe(history_data, width="stretch", hide_index=True)
-    else:
-        st.info("No ROI history recorded yet.")
-
-    if st.button("保存 ROI 快照", type="primary"):
-        metrics_store.record_roi_metrics(roi)
-        st.success("ROI 快照已保存。")
-        st.rerun()
-
-
 def render_github() -> None:
     """Render GitHub integration page."""
     st.title("GitHub 集成")
@@ -989,8 +865,6 @@ def main() -> None:
         render_euvd()
     elif page == "github":
         render_github()
-    elif page == "roi":
-        render_roi()
     elif page == "settings":
         render_settings()
 

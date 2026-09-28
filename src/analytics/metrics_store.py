@@ -4,7 +4,6 @@ Stores:
 - Scan metrics (per commit)
 - Finding metrics (lifecycle tracking)
 - Agent performance metrics
-- ROI calculations
 """
 
 from __future__ import annotations
@@ -16,10 +15,8 @@ from pathlib import Path
 from typing import Any
 
 from src.analytics.models import (
-    AgentMetrics,
     DashboardSummary,
     FindingMetrics,
-    ROIMetrics,
     ScanMetrics,
     SeverityDistribution,
 )
@@ -35,7 +32,6 @@ class MetricsStore:
     - Scan operations and results
     - Finding lifecycle (detection → triage → ticket → fix)
     - Agent effectiveness metrics
-    - ROI calculations
     """
 
     def __init__(self, db_path: Path) -> None:
@@ -122,22 +118,6 @@ class MetricsStore:
                     period_start TIMESTAMP NOT NULL,
                     period_end TIMESTAMP NOT NULL,
                     metrics_json TEXT NOT NULL,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            """)
-
-            # ROI metrics
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS roi_metrics (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    period_start TIMESTAMP NOT NULL,
-                    period_end TIMESTAMP NOT NULL,
-                    llm_cost_usd REAL DEFAULT 0,
-                    compute_cost_usd REAL DEFAULT 0,
-                    total_value_usd REAL DEFAULT 0,
-                    roi_percentage REAL DEFAULT 0,
-                    time_saved_hours REAL DEFAULT 0,
-                    effectiveness_score REAL DEFAULT 0,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             """)
@@ -456,100 +436,6 @@ class MetricsStore:
     # Aggregate Metrics
     # -------------------------------------------------------------------------
 
-    def get_agent_metrics(
-        self,
-        period_start: datetime,
-        period_end: datetime,
-    ) -> AgentMetrics:
-        """Calculate agent metrics for a period.
-
-        Args:
-            period_start: Start of period.
-            period_end: End of period.
-
-        Returns:
-            Aggregated agent metrics.
-        """
-        with sqlite3.connect(self.db_path) as conn:
-            # Scan metrics
-            scan_stats = conn.execute(
-                """
-                SELECT
-                    COUNT(*) as total,
-                    SUM(CASE WHEN completed_at IS NOT NULL THEN 1 ELSE 0 END) as successful,
-                    SUM(CASE WHEN completed_at IS NULL THEN 1 ELSE 0 END) as failed,
-                    AVG(duration_seconds) as avg_duration
-                FROM scans
-                WHERE started_at >= ? AND started_at <= ?
-            """,
-                (period_start.isoformat(), period_end.isoformat()),
-            ).fetchone()
-
-            # Finding metrics
-            finding_stats = conn.execute(
-                """
-                SELECT
-                    COUNT(*) as total,
-                    COUNT(DISTINCT vuln_id) as unique_vulns,
-                    SUM(CASE WHEN suppressed = 1 THEN 1 ELSE 0 END) as suppressed,
-                    SUM(CASE WHEN triaged_at IS NOT NULL THEN 1 ELSE 0 END) as triaged,
-                    AVG(time_to_triage_seconds) as avg_triage_time,
-                    SUM(CASE WHEN ticket_key IS NOT NULL THEN 1 ELSE 0 END) as ticketed,
-                    AVG(time_to_ticket_seconds) as avg_ticket_time,
-                    SUM(CASE WHEN fix_started_at IS NOT NULL THEN 1 ELSE 0 END) as fix_attempted,
-                    SUM(CASE WHEN fix_completed_at IS NOT NULL THEN 1 ELSE 0 END) as fix_successful,
-                    AVG(time_to_fix_seconds) as avg_fix_time,
-                    SUM(CASE WHEN pr_url IS NOT NULL THEN 1 ELSE 0 END) as prs_created
-                FROM findings
-                WHERE detected_at >= ? AND detected_at <= ?
-            """,
-                (period_start.isoformat(), period_end.isoformat()),
-            ).fetchone()
-
-        total_scans = scan_stats[0] or 0
-        successful_scans = scan_stats[1] or 0
-        failed_scans = scan_stats[2] or 0
-        avg_scan_duration = scan_stats[3] or 0.0
-
-        total_findings = finding_stats[0] or 0
-        unique_vulns = finding_stats[1] or 0
-        suppressed = finding_stats[2] or 0
-        triaged = finding_stats[3] or 0
-        avg_triage_time = finding_stats[4] or 0.0
-        ticketed = finding_stats[5] or 0
-        avg_ticket_time = finding_stats[6] or 0.0
-        fix_attempted = finding_stats[7] or 0
-        fix_successful = finding_stats[8] or 0
-        avg_fix_time = finding_stats[9] or 0.0
-        prs_created = finding_stats[10] or 0
-
-        fix_success_rate = (fix_successful / fix_attempted) if fix_attempted > 0 else 0.0
-
-        return AgentMetrics(
-            period_start=period_start,
-            period_end=period_end,
-            total_scans=total_scans,
-            successful_scans=successful_scans,
-            failed_scans=failed_scans,
-            avg_scan_duration_seconds=avg_scan_duration,
-            total_findings=total_findings,
-            unique_vulnerabilities=unique_vulns,
-            suppressed_findings=suppressed,
-            triaged_findings=triaged,
-            avg_triage_time_seconds=avg_triage_time,
-            tickets_created=ticketed,
-            avg_time_to_ticket_seconds=avg_ticket_time,
-            fixes_attempted=fix_attempted,
-            fixes_successful=fix_successful,
-            fix_success_rate=fix_success_rate,
-            avg_time_to_fix_seconds=avg_fix_time,
-            prs_created=prs_created,
-            # Was left at its default 0.0, so the ROI page's triage figure was
-            # structurally always 0% however much the agent triaged. Share of
-            # findings that came back with an assessment.
-            auto_triage_accuracy=(triaged / total_findings) if total_findings else 0.0,
-        )
-
     def get_dashboard_summary(self) -> DashboardSummary:
         """Get summary data for dashboard display.
 
@@ -698,72 +584,3 @@ class MetricsStore:
                 for r in recent_fixes_rows
             ],
         )
-
-    def record_roi_metrics(self, roi: ROIMetrics) -> None:
-        """Record ROI metrics snapshot.
-
-        Args:
-            roi: ROI metrics to record.
-        """
-        with sqlite3.connect(self.db_path) as conn:
-            conn.execute(
-                """
-                INSERT INTO roi_metrics
-                (period_start, period_end, llm_cost_usd, compute_cost_usd,
-                 total_value_usd, roi_percentage, time_saved_hours, effectiveness_score)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-                (
-                    roi.period_start.isoformat(),
-                    roi.period_end.isoformat(),
-                    roi.llm_api_cost_usd,
-                    roi.compute_cost_usd,
-                    roi.total_value_usd,
-                    roi.roi_percentage,
-                    roi.total_time_saved_hours,
-                    roi.overall_effectiveness,
-                ),
-            )
-            conn.commit()
-
-        logger.info(
-            "Recorded ROI metrics",
-            roi=f"{roi.roi_percentage:.1f}%",
-            value=f"${roi.total_value_usd:.2f}",
-        )
-
-    def get_roi_history(self, limit: int = 12) -> list[dict[str, Any]]:
-        """Get ROI metrics history.
-
-        Args:
-            limit: Maximum records to return.
-
-        Returns:
-            List of ROI metric records.
-        """
-        with sqlite3.connect(self.db_path) as conn:
-            cursor = conn.execute(
-                """
-                SELECT period_start, period_end, llm_cost_usd, compute_cost_usd,
-                       total_value_usd, roi_percentage, time_saved_hours, effectiveness_score
-                FROM roi_metrics
-                ORDER BY period_end DESC
-                LIMIT ?
-            """,
-                (limit,),
-            )
-            rows = cursor.fetchall()
-
-        return [
-            {
-                "period_start": row[0],
-                "period_end": row[1],
-                "llm_cost": row[2],
-                "compute_cost": row[3],
-                "total_value": row[4],
-                "roi_percentage": row[5],
-                "time_saved_hours": row[6],
-                "effectiveness": row[7],
-            }
-            for row in rows
-        ]
