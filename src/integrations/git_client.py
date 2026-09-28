@@ -9,6 +9,7 @@ Provides high-level methods for:
 
 from __future__ import annotations
 
+import asyncio
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -176,44 +177,65 @@ class GitClient:
             return None
         return match.group(1), match.group(2)
 
-    async def push(self, branch_name: str | None = None) -> bool:
+    async def push(self, branch_name: str | None = None, attempts: int = 3) -> bool:
         """Push branch to remote.
 
         With a GitHub App client configured, the push is authenticated with a
         short-lived installation token, so it does not depend on credentials
         being stored in the working copy.
 
+        A push is retried on failure: TLS handshakes to GitHub fail
+        intermittently on some networks ("GnuTLS, handshake failed"), and a
+        push is safe to repeat — sending an already-sent ref is a no-op.
+
         Args:
             branch_name: Branch to push (default: current branch).
+            attempts: How many times to try before giving up.
 
         Returns:
             True if push succeeded.
         """
         branch = branch_name or self.repo.active_branch.name
 
-        try:
-            if self.github_client:
-                slug = self._remote_slug()
-                if not slug:
+        for attempt in range(1, attempts + 1):
+            try:
+                if self.github_client:
+                    slug = self._remote_slug()
+                    if not slug:
+                        logger.error(
+                            "Cannot push with an installation token: remote is not a GitHub repository",
+                            remote=self.remote_name,
+                        )
+                        return False
+
+                    token = await self.github_client._get_installation_token()
+                    owner, repo = slug
+                    url = f"https://x-access-token:{token}@github.com/{owner}/{repo}.git"
+                    self.repo.git.push(url, f"{branch}:{branch}")
+                else:
+                    self.repo.git.push(self.remote_name, branch)
+
+                logger.info("Pushed branch", branch=branch, attempt=attempt)
+                return True
+
+            except Exception as e:
+                if attempt == attempts:
                     logger.error(
-                        "Cannot push with an installation token: remote is not a GitHub repository",
-                        remote=self.remote_name,
+                        "Failed to push",
+                        branch=branch,
+                        attempts=attempts,
+                        error=str(e),
                     )
                     return False
+                logger.warning(
+                    "Push failed, retrying",
+                    branch=branch,
+                    attempt=attempt,
+                    error=str(e).splitlines()[-1] if str(e) else "",
+                )
+                await asyncio.sleep(2 * attempt)
 
-                token = await self.github_client._get_installation_token()
-                owner, repo = slug
-                url = f"https://x-access-token:{token}@github.com/{owner}/{repo}.git"
-                self.repo.git.push(url, f"{branch}:{branch}")
-            else:
-                self.repo.git.push(self.remote_name, branch)
-
-            logger.info("Pushed branch", branch=branch)
-            return True
-
-        except Exception as e:
-            logger.error("Failed to push", branch=branch, error=str(e))
-            return False
+        return False
 
     async def create_pull_request(
         self,
