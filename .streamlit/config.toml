@@ -1,0 +1,101 @@
+# CRA-AGENT dashboard theme.
+#
+# Theming lives here rather than in injected CSS: native theming applies
+# consistently to every element and survives Streamlit upgrades, while CSS
+# selectors target internal class names that change without notice.
+#
+# Light and dark are both defined, which also lets the viewer switch modes in
+# the app menu. Each sets its own accent, since a colour that carries white
+# button text on a light ground is too dark to register on a dark one.
+
+[theme]
+baseRadius = "small"
+buttonRadius = "small"
+showWidgetBorder = true
+showSidebarBorder = true
+linkUnderline = false
+baseFontSize = 15
+headingFontWeights = [600, 600, 600, 500, 500, 500]
+font = "'Source Sans 3':https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@400;500;600;700&display=swap"
+codeFont = "'JetBrains Mono':https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&display=swap"
+codeFontSize = "0.85rem"
+
+[theme.light]
+primaryColor = "#0f766e"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f6f7f8"
+textColor = "#1c2024"
+linkColor = "#0f766e"
+borderColor = "#e2e4e7"
+codeBackgroundColor = "#f6f7f8"
+codeTextColor = "#1c2024"
+dataframeBorderColor = "#e2e4e7"
+dataframeHeaderBackgroundColor = "#f6f7f8"
+
+# Severity and status. Deliberately desaturated — these carry meaning, so
+# they should read as signal rather than decoration.
+redColor = "#b42318"
+orangeColor = "#b54708"
+yellowColor = "#8a6100"
+greenColor = "#067647"
+blueColor = "#175cd3"
+violetColor = "#6941c6"
+grayColor = "#5c6670"
+
+redBackgroundColor = "#fef3f2"
+orangeBackgroundColor = "#fffaeb"
+yellowBackgroundColor = "#fefbe8"
+greenBackgroundColor = "#ecfdf3"
+blueBackgroundColor = "#eff8ff"
+grayBackgroundColor = "#f6f7f8"
+
+# The first entry is what Streamlit uses for a chart that does not encode a
+# category, so it is the app's accent rather than an alarm colour. Severity
+# charts set their own scale (see SEVERITY_COLORS in dashboard/app.py).
+chartCategoricalColors = ["#0f766e", "#175cd3", "#6941c6", "#8a6100", "#5c6670", "#b54708", "#067647"]
+
+[theme.light.sidebar]
+backgroundColor = "#f6f7f8"
+secondaryBackgroundColor = "#eceef0"
+borderColor = "#e2e4e7"
+
+[theme.dark]
+primaryColor = "#2dd4bf"
+backgroundColor = "#0f1216"
+secondaryBackgroundColor = "#171b21"
+textColor = "#e6e8eb"
+linkColor = "#2dd4bf"
+borderColor = "#262c34"
+codeBackgroundColor = "#171b21"
+codeTextColor = "#e6e8eb"
+dataframeBorderColor = "#262c34"
+dataframeHeaderBackgroundColor = "#171b21"
+
+# Lifted for legibility against the dark ground.
+redColor = "#f97066"
+orangeColor = "#f79009"
+yellowColor = "#eaaa08"
+greenColor = "#47cd89"
+blueColor = "#53b1fd"
+violetColor = "#b692f6"
+grayColor = "#98a2b3"
+
+redBackgroundColor = "#2a1513"
+orangeBackgroundColor = "#2a1d0d"
+yellowBackgroundColor = "#2a230d"
+greenBackgroundColor = "#0d2a1c"
+blueBackgroundColor = "#0d1e2e"
+grayBackgroundColor = "#171b21"
+
+chartCategoricalColors = ["#2dd4bf", "#53b1fd", "#b692f6", "#eaaa08", "#98a2b3", "#f79009", "#47cd89"]
+
+[theme.dark.sidebar]
+backgroundColor = "#171b21"
+secondaryBackgroundColor = "#1f242b"
+borderColor = "#262c34"
+
+[server]
+headless = true
+
+[browser]
+gatherUsageStats = false

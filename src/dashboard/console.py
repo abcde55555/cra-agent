@@ -25,13 +25,20 @@ logger = get_logger(__name__)
 SCANNER_CHOICES = ("dependency", "sast", "secrets")
 
 SEVERITY_ORDER = ("critical", "high", "medium", "low", "info")
-SEVERITY_ICON = {
-    "critical": "🔴",
-    "high": "🟠",
-    "medium": "🟡",
-    "low": "🔵",
-    "info": "⚪",
+# Streamlit markdown colors, which follow the theme in both light and dark.
+SEVERITY_COLOR = {
+    "critical": "red",
+    "high": "orange",
+    "medium": "yellow",
+    "low": "blue",
+    "info": "gray",
 }
+
+
+def severity_text(severity: str) -> str:
+    """Render a severity as a theme-colored label."""
+    color = SEVERITY_COLOR.get(severity, "gray")
+    return f":{color}-badge[{severity}]"
 
 
 # =============================================================================
@@ -150,6 +157,45 @@ def _ticket_url(key: str) -> str:
     return f"{base}/browse/{key}" if base else ""
 
 
+def _unticketed_commits() -> list[dict[str, Any]]:
+    """Find commits whose findings did not all get tickets.
+
+    Tickets can fail on a transient Jira outage or a bug, and the run records
+    the finding either way. Those commits are worth reprocessing, which is safe
+    because tickets are looked up by finding before being created.
+
+    Returns:
+        One entry per commit: {"commit", "branch", "missing", "total"}.
+    """
+    import sqlite3
+
+    from config.settings import get_settings
+
+    db = Path(get_settings().metrics_db_path)
+    if not db.exists():
+        return []
+
+    try:
+        with sqlite3.connect(db) as conn:
+            rows = conn.execute(
+                """
+                SELECT s.commit_hash,
+                       s.branch,
+                       SUM(CASE WHEN f.ticket_key IS NULL AND f.suppressed = 0 THEN 1 ELSE 0 END),
+                       COUNT(*)
+                FROM findings f
+                JOIN scans s ON f.scan_id = s.scan_id
+                GROUP BY s.commit_hash, s.branch
+                HAVING SUM(CASE WHEN f.ticket_key IS NULL AND f.suppressed = 0 THEN 1 ELSE 0 END) > 0
+                """
+            ).fetchall()
+    except sqlite3.Error as e:
+        logger.error("Cannot read findings", error=str(e))
+        return []
+
+    return [{"commit": r[0] or "", "branch": r[1] or "", "missing": r[2], "total": r[3]} for r in rows if r[0]]
+
+
 # =============================================================================
 # Tab 1 — monitored repositories
 # =============================================================================
@@ -180,7 +226,7 @@ def _render_monitored_repos() -> None:
         for repo in repos:
             cols = st.columns([3, 1.2, 1.6, 1.6, 0.9, 0.9])
             cols[0].markdown(f"`{repo.name}`  \n<small>{repo.description or '—'}</small>", unsafe_allow_html=True)
-            cols[1].markdown("🟢 启用" if repo.enabled else "⚪ 停用")
+            cols[1].markdown("启用" if repo.enabled else "停用")
 
             current = repo.jira_project_key
             if project_keys:
@@ -390,6 +436,12 @@ def _render_results() -> None:
     ):
         col.metric(label, value)
 
+    if total > with_ticket:
+        st.caption(
+            f"{total - with_ticket} 条问题没有工单。建单可能因 Jira 瞬时故障失败，"
+            "到「操作」页的「补建工单」重跑即可 —— 已有的不会重复建。"
+        )
+
     st.markdown("---")
 
     severity_filter = st.multiselect(
@@ -433,7 +485,7 @@ def _render_results() -> None:
 
     for row in rows:
         cols = st.columns([1.1, 2.6, 1.8, 1.2, 1.2])
-        cols[0].markdown(f"{SEVERITY_ICON.get(row.severity, '⚪')} {row.severity}")
+        cols[0].markdown(severity_text(row.severity))
         cols[1].markdown(
             f"`{row.vuln_id or row.finding_id[:8]}`  \n"
             f"<small>{row.scanner} · {row.detected_at.strftime('%Y-%m-%d %H:%M')}</small>",
@@ -513,20 +565,18 @@ def _render_actions() -> None:
                 st.info("这个提交没有发现问题。")
             else:
                 counts = outcome.severity_counts
-                summary = "　".join(
-                    f"{SEVERITY_ICON.get(s, '⚪')} {s} {counts[s]}" for s in SEVERITY_ORDER if s in counts
-                )
+                summary = "　".join(f"{severity_text(s)} **{counts[s]}**" for s in SEVERITY_ORDER if s in counts)
                 st.markdown(f"**发现 {len(outcome.findings)} 个问题**　{summary}")
                 for finding in outcome.findings:
-                    with st.expander(
-                        f"{SEVERITY_ICON.get(finding['severity'], '⚪')} "
-                        f"{finding.get('vuln_id') or finding['scanner']} — {finding['title'][:70]}"
-                    ):
+                    with st.expander(f"{finding.get('vuln_id') or finding['scanner']} — {finding['title'][:70]}"):
                         st.markdown(f"**位置**　`{finding['file_path']}:{finding['line_start']}`")
                         st.markdown(f"**扫描器**　{finding['scanner']}")
                         st.markdown(f"**描述**　{finding['description'][:400]}")
                         if finding.get("code_snippet"):
                             st.code(finding["code_snippet"], language="text")
+
+    st.markdown("---")
+    _render_backfill()
 
     st.markdown("---")
     st.markdown("#### 运行完整流水线")
@@ -544,6 +594,99 @@ def _render_actions() -> None:
     st.caption("运行状态见终端输出；结果会写入仪表盘的数据库，刷新本页即可看到。")
 
 
+def _render_backfill() -> None:
+    """Reprocess commits whose findings did not all get tickets.
+
+    Ticket creation can fail on a transient Jira outage, and the run records
+    the finding either way. Reprocessing is safe: finding ids are deterministic
+    per commit, and a ticket is looked up by finding before being created, so
+    what already exists is reused and only what is missing is added.
+    """
+    st.markdown("#### 补建工单")
+    pending = _unticketed_commits()
+
+    if not pending:
+        st.caption("所有问题都有对应工单，无需补建。")
+        return
+
+    for entry in pending:
+        st.markdown(
+            f"`{entry['commit'][:7]}`（分支 `{entry['branch'] or '未知'}`）"
+            f" —— {entry['total']} 条问题中 **{entry['missing']} 条没有工单**"
+        )
+    st.caption(
+        "重跑该提交会重新扫描、评估并建单。已建过的不再重复，只补缺失的。"
+        "每个问题的大模型评估约 30–60 秒，因此整轮可能需要数分钟。"
+    )
+
+    from config.settings import get_settings
+
+    settings = get_settings()
+
+    # Where the commit might live locally: clones made by the panel, plus the
+    # repository the agent polls.
+    candidates: list[tuple[str, Path]] = []
+    for repo in _watchlist().load():
+        clone = Path("./repos") / repo.repo
+        if (clone / ".git").exists():
+            candidates.append((f"{repo.name}（面板克隆）", clone))
+    polled = Path(settings.git_repo_path)
+    if (polled / ".git").exists():
+        candidates.append((f"{polled}（Agent 轮询）", polled))
+
+    if not candidates:
+        st.warning(
+            "本地找不到任何仓库。先用上面的「开始扫描」克隆一个，或确认 `.env` 里的 `GIT_REPO_PATH` 指向有效的仓库。"
+        )
+        return
+
+    labels = [label for label, _ in candidates]
+    picked = st.selectbox("在哪个本地仓库里找这些提交", labels, key="backfill_repo")
+    repo_path = dict(candidates)[picked]
+
+    import git as gitpy
+
+    try:
+        repo = gitpy.Repo(repo_path)
+        present = []
+        for entry in pending:
+            try:
+                repo.commit(entry["commit"])
+                present.append(entry)
+            except Exception:
+                st.caption(f"`{entry['commit'][:7]}` 不在 `{repo_path}` 里，跳过。")
+    except Exception as e:
+        st.error(f"无法读取仓库 {repo_path}：{e}")
+        return
+
+    if not present:
+        st.warning(
+            f"这些提交都不在 `{repo_path}` 里。补建需要能读到该提交的本地仓库 —— "
+            "如果它来自别的仓库，请把那个仓库克隆到 `./repos/` 后重试。"
+        )
+        return
+
+    if st.button(f"重跑 {len(present)} 个提交并补建工单", type="primary", key="backfill_run"):
+        from src.services.pipeline import PipelineRunner
+
+        runner = PipelineRunner(settings)
+        for entry in present:
+            with st.spinner(f"处理 {entry['commit'][:7]}…（可能需要数分钟）"):
+                outcome = runner.run_commit(repo_path, entry["commit"], entry["branch"])
+
+            if not outcome.ok:
+                st.error(f"`{entry['commit'][:7]}` 失败：{'；'.join(outcome.errors)[:300]}")
+                continue
+
+            st.success(
+                f"`{entry['commit'][:7]}` 完成 —— 问题 {outcome.findings} 条，"
+                f"评估 {outcome.triaged} 条，工单 {outcome.tickets} 个"
+                + (f"，失败 {outcome.tickets_failed} 个" if outcome.tickets_failed else "")
+            )
+
+        st.caption("完成。刷新本页查看最新工单状态。")
+
+
 # =============================================================================
 # Entry point
 # =============================================================================
@@ -551,10 +694,17 @@ def _render_actions() -> None:
 
 def render_console() -> None:
     """Render the control panel page."""
-    st.markdown("## 🎛️ 控制台")
+    st.markdown("## 控制台")
     st.caption("在一个地方管理监控目标、Jira 项目，并查看问题、工单和 PR。")
 
-    tabs = st.tabs(["🎯 监控目标", "🗂️ Jira 项目", "📋 问题 / 工单 / PR", "⚡ 操作"])
+    tabs = st.tabs(
+        [
+            ":material/track_changes: 监控目标",
+            ":material/folder_managed: Jira 项目",
+            ":material/assignment: 问题 / 工单 / PR",
+            ":material/bolt: 操作",
+        ]
+    )
 
     with tabs[0]:
         _render_monitored_repos()

@@ -560,30 +560,31 @@ class JiraClient:
         self,
         jql: str,
         max_results: int = 50,
+        fields: str = "key,summary,status",
     ) -> list[dict[str, Any]]:
         """Search for issues using JQL.
+
+        Uses the /search/jql endpoint. Atlassian removed the older
+        POST /rest/api/3/search, which now answers 410 Gone, so a client still
+        calling it fails outright.
 
         Args:
             jql: JQL query string.
             max_results: Maximum results to return.
+            fields: Comma-separated fields to return.
 
         Returns:
             List of issue data.
         """
-        payload = {
-            "jql": jql,
-            "maxResults": max_results,
-        }
-
         try:
-            response = await self.client.post("/rest/api/3/search", json=payload)
+            response = await self.client.get(
+                "/rest/api/3/search/jql",
+                params={"jql": jql, "maxResults": max_results, "fields": fields},
+            )
             response.raise_for_status()
-
-            data = response.json()
-            return data.get("issues", [])
-
-        except httpx.HTTPStatusError as e:
-            logger.error("Failed to search issues", jql=jql, error=str(e))
+            return response.json().get("issues", [])
+        except httpx.HTTPError as e:
+            logger.error("Failed to search issues", jql=jql, error=describe_error(e))
             raise
 
     # -------------------------------------------------------------------------
