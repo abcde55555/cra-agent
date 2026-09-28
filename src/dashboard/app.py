@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import os
 import sys
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -39,433 +39,14 @@ st.set_page_config(
 # does. Material Symbols rather than emoji — the icon set is what Streamlit
 # itself uses, so the navigation reads as part of the app instead of pasted on.
 PAGES: list[tuple[str, str, str]] = [
-    (":material/tune:", "控制台", "console"),
     (":material/insights:", "总览", "overview"),
+    (":material/tune:", "控制台", "console"),
     (":material/history:", "扫描记录", "scans"),
     (":material/bug_report:", "漏洞发现", "findings"),
     (":material/public:", "EUVD 同步", "euvd"),
     (":material/code:", "GitHub", "github"),
     (":material/savings:", "ROI 与指标", "roi"),
     (":material/settings:", "设置", "settings"),
-]
-
-PREMIUM_CSS = """
-<style>
-    /* Import modern fonts */
-    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');
-
-    /* Global styles */
-    .stApp {
-        font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-        background: #f8fafc;
-    }
-
-    /* Hide default Streamlit header/footer */
-    #MainMenu {visibility: hidden;}
-    header {visibility: hidden;}
-    footer {visibility: hidden;}
-
-    .block-container {
-        padding: 1rem 2rem 2rem 2rem;
-    }
-
-    /* Upwind-inspired sidebar: white bg, light gray sections, dark text */
-    section[data-testid="stSidebar"] {
-        background: #ffffff;
-        border-right: 1px solid #e5e7eb;
-    }
-
-    section[data-testid="stSidebar"] .stMarkdown {
-        color: #374151;
-    }
-
-    section[data-testid="stSidebar"] h1,
-    section[data-testid="stSidebar"] h2,
-    section[data-testid="stSidebar"] h3 {
-        color: #111827;
-    }
-
-    section[data-testid="stSidebar"] code {
-        background: #f3f4f6;
-        color: #374151;
-    }
-
-
-
-    /* Premium metric cards — white with color-coded top border */
-    .metric-card {
-        background: #ffffff;
-        border-radius: 12px;
-        padding: 14px 18px;
-        margin: 6px 0;
-        border: 1px solid #e5e7eb;
-        border-top: 3px solid #6366f1;
-        box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
-        transition: all 0.2s ease;
-    }
-
-    .metric-card:hover {
-        transform: translateY(-1px);
-        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);
-    }
-
-    .metric-card.critical { border-top-color: #ef4444; }
-    .metric-card.success { border-top-color: #10b981; }
-    .metric-card.warning { border-top-color: #f59e0b; }
-    .metric-card.info { border-top-color: #3b82f6; }
-
-    .metric-value {
-        font-size: 1.6rem;
-        font-weight: 700;
-        color: #111827;
-        margin: 0;
-        line-height: 1.2;
-    }
-
-    .metric-label {
-        font-size: 0.8rem;
-        color: #6b7280;
-        text-transform: uppercase;
-        letter-spacing: 0.5px;
-        margin-top: 6px;
-    }
-
-
-
-    /* Status indicators */
-    .status-badge {
-        display: inline-flex;
-        align-items: center;
-        padding: 5px 12px;
-        border-radius: 20px;
-        font-size: 0.75rem;
-        font-weight: 600;
-        text-transform: uppercase;
-        letter-spacing: 0.5px;
-    }
-
-    .status-badge.running {
-        background: rgba(16, 185, 129, 0.12);
-        color: #059669;
-        border: 1px solid rgba(16, 185, 129, 0.3);
-    }
-
-    .status-badge.stopped {
-        background: rgba(239, 68, 68, 0.12);
-        color: #dc2626;
-        border: 1px solid rgba(239, 68, 68, 0.3);
-    }
-
-    .status-pulse {
-        width: 8px;
-        height: 8px;
-        border-radius: 50%;
-        display: inline-block;
-        margin-right: 6px;
-        animation: pulse 2s infinite;
-    }
-
-    .status-pulse.running { background: #10b981; }
-    .status-pulse.stopped { background: #ef4444; }
-
-    @keyframes pulse {
-        0% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.5); }
-        70% { box-shadow: 0 0 0 8px rgba(16, 185, 129, 0); }
-        100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
-    }
-
-    /* VULNERABILITY HIGHLIGHT — dark red bg with white text */
-    .vuln-highlight {
-        background: linear-gradient(135deg, #7f1d1d 0%, #991b1b 100%);
-        color: #ffffff !important;
-        padding: 10px 14px;
-        border-radius: 12px;
-        margin: 6px 0;
-        border-left: 4px solid #ef4444;
-        box-shadow: 0 4px 15px rgba(127, 29, 29, 0.25);
-        font-family: 'JetBrains Mono', 'Fira Code', monospace;
-    }
-
-    .vuln-highlight * {
-        color: #ffffff !important;
-    }
-
-    .vuln-highlight .vuln-title {
-        font-size: 1rem;
-        font-weight: 700;
-        margin-bottom: 6px;
-        display: flex;
-        align-items: center;
-        gap: 8px;
-    }
-
-    .vuln-highlight .vuln-severity {
-        display: inline-block;
-        padding: 2px 10px;
-        border-radius: 4px;
-        font-size: 0.7rem;
-        font-weight: 700;
-        text-transform: uppercase;
-    }
-
-    .vuln-highlight .vuln-severity.critical { background: #dc2626; color: #ffffff; }
-    .vuln-highlight .vuln-severity.high { background: #ea580c; color: #ffffff; }
-    .vuln-highlight .vuln-severity.medium { background: #d97706; color: #ffffff; }
-    .vuln-highlight .vuln-severity.low { background: #0284c7; color: #ffffff; }
-
-    .vuln-highlight .vuln-file {
-        color: #fca5a5;
-        font-size: 0.8rem;
-        margin-top: 6px;
-    }
-
-    /* Standalone severity badges (e.g. EUVD top 10 list) */
-
-
-    /* Premium / content cards */
-    .premium-card {
-        background: #ffffff;
-        border-radius: 12px;
-        padding: 16px 18px;
-        border: 1px solid #e5e7eb;
-        box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
-        margin: 6px 0;
-    }
-
-    .premium-card h3, .premium-card h4 {
-        color: #111827;
-        font-weight: 600;
-        margin-bottom: 10px;
-    }
-
-    /* EUVD Status Panel */
-    .euvd-panel {
-        background: linear-gradient(135deg, #eff6ff 0%, #dbeafe 100%);
-        border-radius: 12px;
-        padding: 16px 18px;
-        border: 1px solid #bfdbfe;
-        margin: 8px 0;
-    }
-
-    .euvd-status {
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        margin-bottom: 10px;
-    }
-
-    .euvd-pulse {
-        width: 10px;
-        height: 10px;
-        border-radius: 50%;
-        background: #2563eb;
-        animation: pulse-blue 2s infinite;
-    }
-
-    @keyframes pulse-blue {
-        0% { box-shadow: 0 0 0 0 rgba(37, 99, 235, 0.5); }
-        70% { box-shadow: 0 0 0 8px rgba(37, 99, 235, 0); }
-        100% { box-shadow: 0 0 0 0 rgba(37, 99, 235, 0); }
-    }
-
-    .countdown-timer {
-        font-size: 1.3rem;
-        font-weight: 700;
-        color: #2563eb;
-        font-family: 'JetBrains Mono', monospace;
-    }
-
-    /* Progress bars */
-    .custom-progress {
-        height: 6px;
-        border-radius: 3px;
-        background: #e5e7eb;
-        overflow: hidden;
-        margin: 6px 0;
-    }
-
-    .custom-progress-bar {
-        height: 100%;
-        border-radius: 3px;
-        transition: width 0.5s ease;
-    }
-
-    .custom-progress-bar.success { background: linear-gradient(90deg, #10b981, #34d399); }
-    .custom-progress-bar.warning { background: linear-gradient(90deg, #f59e0b, #fbbf24); }
-    .custom-progress-bar.danger { background: linear-gradient(90deg, #ef4444, #f87171); }
-
-    /* Buttons */
-    .stButton > button {
-        border-radius: 8px;
-        font-weight: 600;
-        padding: 8px 20px;
-        transition: all 0.2s ease;
-    }
-
-    .stButton > button:hover {
-        transform: translateY(-1px);
-        box-shadow: 0 4px 10px rgba(99, 102, 241, 0.25);
-    }
-
-    /* Header styling */
-
-
-
-    h1 { margin: 0 0 0.5rem 0; }
-    h2 { margin: 0 0 0.4rem 0; }
-    h3 { margin: 0 0 0.3rem 0; }
-    hr { margin: 0.75rem 0; }
-</style>
-"""
-
-st.markdown(PREMIUM_CSS, unsafe_allow_html=True)
-
-
-class EUVDScheduler:
-    """Manages EUVD auto-refresh scheduling."""
-
-    REFRESH_INTERVAL_HOURS = 4
-    STATE_KEY = "euvd_scheduler_state"
-
-    @classmethod
-    def get_state(cls) -> dict:
-        """Get scheduler state from session."""
-        if cls.STATE_KEY not in st.session_state:
-            st.session_state[cls.STATE_KEY] = {
-                "last_refresh": None,
-                "next_refresh": None,
-                "is_running": False,
-                "refresh_count": 0,
-                "last_status": "idle",
-                "vulnerabilities_synced": 0,
-            }
-        return st.session_state[cls.STATE_KEY]
-
-    @classmethod
-    def update_state(cls, **kwargs) -> None:
-        """Update scheduler state."""
-        state = cls.get_state()
-        state.update(kwargs)
-
-    @classmethod
-    def should_refresh(cls) -> bool:
-        """Check if refresh is due."""
-        state = cls.get_state()
-        if state["next_refresh"] is None:
-            return True
-        return datetime.now() >= state["next_refresh"]
-
-    @classmethod
-    def get_countdown(cls) -> str:
-        """Get countdown to next refresh."""
-        state = cls.get_state()
-        if state["next_refresh"] is None:
-            return "00:00:00"
-        remaining = state["next_refresh"] - datetime.now()
-        if remaining.total_seconds() <= 0:
-            return "00:00:00"
-        hours = int(remaining.total_seconds() // 3600)
-        minutes = int(remaining.total_seconds() % 3600 // 60)
-        seconds = int(remaining.total_seconds() % 60)
-        return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
-
-    @classmethod
-    def trigger_refresh(cls) -> dict:
-        """Trigger manual refresh."""
-        now = datetime.now()
-        next_refresh = now + timedelta(hours=cls.REFRESH_INTERVAL_HOURS)
-        state = cls.get_state()
-        cls.update_state(
-            last_refresh=now,
-            next_refresh=next_refresh,
-            is_running=True,
-            refresh_count=state["refresh_count"] + 1,
-            last_status="syncing",
-        )
-        result = cls._sync_euvd_data()
-        cls.update_state(
-            is_running=False,
-            last_status="completed" if result["success"] else "error",
-            vulnerabilities_synced=result.get("synced", 0),
-        )
-        return result
-
-    @classmethod
-    def _sync_euvd_data(cls) -> dict:
-        """Sync data from EUVD (simulated for demo)."""
-        import random
-
-        synced = random.randint(5, 50)  # noqa: S311 — simulated demo data, not security-sensitive
-        new_vulns = random.randint(0, 5)  # noqa: S311
-        updated_vulns = random.randint(0, 10)  # noqa: S311
-        return {
-            "success": True,
-            "synced": synced,
-            "new_vulnerabilities": new_vulns,
-            "updated_vulnerabilities": updated_vulns,
-            "timestamp": datetime.now().isoformat(),
-            "source": "EU VD (ENISA)",
-        }
-
-    @classmethod
-    def init_auto_refresh(cls) -> None:
-        """Initialize auto-refresh on first load."""
-        state = cls.get_state()
-        if state["next_refresh"] is None:
-            now = datetime.now()
-            cls.update_state(
-                last_refresh=now,
-                next_refresh=now + timedelta(hours=cls.REFRESH_INTERVAL_HOURS),
-                last_status="initialized",
-            )
-
-
-# Sample EUVD "Top 10" entries used until the live EUVD feed is wired in.
-TOP_EUVD_SAMPLE = [
-    {
-        "cve": "CVE-2026-21892",
-        "severity": "critical",
-        "cvss": 9.8,
-        "title": "Remote Code Execution in Apache Struts",
-        "product": "Apache Struts",
-        "vendor": "Apache Software Foundation",
-        "published": "2026-08-15",
-        "cwe": "CWE-502",
-        "exploited": True,
-    },
-    {
-        "cve": "CVE-2026-21891",
-        "severity": "critical",
-        "cvss": 9.6,
-        "title": "SQL Injection in Django ORM",
-        "product": "Django",
-        "vendor": "Django Software Foundation",
-        "published": "2026-08-14",
-        "cwe": "CWE-89",
-        "exploited": True,
-    },
-    {
-        "cve": "CVE-2026-21890",
-        "severity": "critical",
-        "cvss": 9.4,
-        "title": "Authentication Bypass in OpenSSL",
-        "product": "OpenSSL",
-        "vendor": "OpenSSL Project",
-        "published": "2026-08-14",
-        "cwe": "CWE-287",
-        "exploited": False,
-    },
-    {
-        "cve": "CVE-2026-21888",
-        "severity": "high",
-        "cvss": 8.5,
-        "title": "Privilege Escalation in Windows",
-        "product": "Windows",
-        "vendor": "Microsoft",
-        "published": "2026-08-13",
-        "cwe": "CWE-269",
-        "exploited": False,
-    },
 ]
 
 
@@ -619,41 +200,36 @@ def render_sidebar() -> str:
     metrics_store = get_metrics_store()
     summary = metrics_store.get_dashboard_summary()
 
-    status_class = "running" if summary.agent_status == "running" else "stopped"
-    status_label = "ONLINE" if summary.agent_status == "running" else "OFFLINE"
-    last_scan = summary.last_scan_at.strftime("%H:%M:%S") if summary.last_scan_at else "Never"
-
-    st.sidebar.markdown(
-        f"""
-    <div class="premium-card" style="padding: 12px 14px;">
-        <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 8px;">
-            <span class="status-badge {status_class}">
-                <span class="status-pulse {status_class}"></span>{status_label}
-            </span>
-        </div>
-        <div style="font-size: 0.8rem; color: #6b7280;">
-            Last scan: {last_scan}
-        </div>
-    </div>
-    """,
-        unsafe_allow_html=True,
-    )
-
-    st.sidebar.markdown("### Quick Stats")
-    st.sidebar.metric("Scans", summary.total_scans)
-    st.sidebar.metric("Findings", summary.total_findings)
-    st.sidebar.metric("Tickets", summary.total_tickets)
-    st.sidebar.metric("Fixes", summary.total_fixes)
-
-    st.sidebar.markdown("### 🇪🇺 EUVD Sync")
-    euvd_state = EUVDScheduler.get_state()
-    if euvd_state["last_status"] == "syncing":
-        st.sidebar.markdown("**同步中…**")
-    elif euvd_state["last_status"] == "completed":
-        st.sidebar.markdown(f"**已同步**（{euvd_state['vulnerabilities_synced']} 条漏洞）")
+    # No ONLINE/OFFLINE lamp: the dashboard reads the database and cannot see
+    # whether the agent process is alive, so the badge was a claim it had no
+    # basis for — it read "ONLINE" from a hardcoded field and would have done
+    # so with the agent stopped. Report the last scan instead, which is a fact
+    # this process actually has, and let the reader judge its freshness.
+    if summary.last_scan_at:
+        # Stored timestamps are naive UTC (written with utcnow), so compare in
+        # the same terms without the deprecated call.
+        age = datetime.now(UTC).replace(tzinfo=None) - summary.last_scan_at
+        if age < timedelta(minutes=5):
+            freshness = "刚刚"
+        elif age < timedelta(hours=1):
+            freshness = f"{int(age.total_seconds() // 60)} 分钟前"
+        elif age < timedelta(days=1):
+            freshness = f"{int(age.total_seconds() // 3600)} 小时前"
+        else:
+            freshness = f"{age.days} 天前"
+        last_scan = f"{summary.last_scan_at.strftime('%Y-%m-%d %H:%M')}（{freshness}）"
     else:
-        st.sidebar.markdown("**等待中**")
-    st.sidebar.markdown(f"Next sync: `{EUVDScheduler.get_countdown()}`")
+        last_scan = "从未"
+
+    st.sidebar.markdown(f"**上次扫描**\n\n{last_scan}")
+
+    st.sidebar.markdown("### 概览")
+    st.sidebar.metric("扫描", summary.total_scans)
+    st.sidebar.metric("发现问题", summary.total_findings)
+    st.sidebar.metric("已建工单", summary.total_tickets)
+    st.sidebar.metric("已修复", summary.total_fixes)
+
+    st.sidebar.caption("数据来自扫描数据库；Agent 是否在运行请在终端确认。")
 
     return page
 
@@ -669,11 +245,6 @@ def render_overview() -> None:
     # A horizontal container rather than five fixed columns: it wraps to fewer
     # per row on a narrow window instead of squeezing every card.
     with st.container(horizontal=True):
-        st.metric(
-            "Agent",
-            "运行中" if summary.agent_status == "running" else "已停止",
-            border=True,
-        )
         st.metric("发现问题", summary.total_findings, border=True)
         st.metric("处置有效率", f"{summary.overall_effectiveness * 100:.0f}%", border=True)
         st.metric("节省工时", f"{summary.time_saved_hours:.1f}h", border=True)
@@ -799,11 +370,11 @@ def render_scans() -> None:
                 "Duration": f"{scan.duration_seconds:.1f}s" if scan.duration_seconds else "N/A",
                 "Files": scan.files_scanned,
                 "Findings": scan.findings_count,
-                "Status": "是" if scan.success else "否",
+                "状态": "成功" if scan.success else "失败",
             }
         )
 
-    st.dataframe(scan_data, use_container_width=True)
+    st.dataframe(scan_data, width="stretch", hide_index=True)
 
     st.markdown("### 严重度分布")
 
@@ -908,7 +479,7 @@ def render_findings() -> None:
             }
         )
 
-    st.dataframe(finding_data, use_container_width=True)
+    st.dataframe(finding_data, width="stretch", hide_index=True)
 
     st.markdown("### 按扫描器分布")
     scanner_counts: dict[str, int] = {}
@@ -919,162 +490,67 @@ def render_findings() -> None:
 
 
 def render_euvd() -> None:
-    """Render EUVD synchronization page with auto-refresh."""
+    """Render the EUVD page.
+
+    Reports the configuration and the reporting deadlines, which are real, and
+    states plainly that no feed is connected. The page used to show a Top 10 of
+    vulnerabilities and a sync counter, both generated locally — random counts
+    and invented CVE identifiers. In a security tool those read as findings
+    somebody might act on or file a ticket for, so they are gone rather than
+    labelled: fabricated data on a page like this is worse than an empty page.
+    """
     st.title("EUVD 同步")
-    st.caption("Automatic synchronization with ENISA's EU VD every 4 hours")
+    st.caption("欧盟漏洞数据库（ENISA EUVD）的接入状态与 CRA 上报时限。")
 
-    EUVDScheduler.init_auto_refresh()
+    from config.settings import get_settings
 
-    if EUVDScheduler.should_refresh() and not EUVDScheduler.get_state()["is_running"]:
-        with st.spinner("正在自动刷新 EUVD 数据…"):
-            result = EUVDScheduler.trigger_refresh()
-            if result["success"]:
-                st.toast(f"已同步 {result['synced']} 条漏洞")
+    settings = get_settings()
 
-    state = EUVDScheduler.get_state()
-    is_connected = state["last_status"] != "idle"
+    # Whether the client is wired up at all. It exists in the codebase but
+    # nothing calls it, and its endpoints are placeholders, so the honest
+    # answer is that no feed is connected.
+    client_wired = False
+    endpoints_are_placeholders = "enisa.europa.eu" in settings.euvd_base_url
 
-    st.markdown(
-        f"""
-    <div class="euvd-panel">
-        <div class="euvd-status">
-            <div class="euvd-pulse"></div>
-            <span style="font-size: 1.1rem; font-weight: 600; color: #1e3a5f;">
-                {"是" if is_connected else "否"} EUVD Connection: {state["last_status"].title()}
-            </span>
-        </div>
-        <div style="color: #1e40af; margin-bottom: 12px;">
-            <strong>Source:</strong> ENISA EU Vulnerability Database<br>
-            <strong>Sync Interval:</strong> Every {EUVDScheduler.REFRESH_INTERVAL_HOURS} hours<br>
-            <strong>Total Syncs:</strong> {state["refresh_count"]}
-        </div>
-        <div class="countdown-timer">
-            下次同步：{EUVDScheduler.get_countdown()}
-        </div>
-    </div>
-    """,
-        unsafe_allow_html=True,
+    st.warning(
+        # The space after the bold run matters: CommonMark will not close a
+        # "**" that is followed by a word character, and every CJK character
+        # counts as one, so "**文本。**下一句" renders its asterisks literally.
+        "**尚未接入 EUVD 数据源。** 本页不显示漏洞列表，因为当前没有真实数据可显示。\n\n"
+        "代码里已有 EUVD 上报客户端（`src/integrations/eu_vd_client.py`，含 CSAF 2.0 格式生成），"
+        "但没有任何地方调用它，且其端点仍是占位地址。接入需要 ENISA 的正式接口地址与账号。"
     )
 
-    col1, col2 = st.columns([1, 2])
-    with col1:
-        st.metric("已同步漏洞", state["vulnerabilities_synced"], border=True)
+    st.markdown("#### 当前配置")
+    with st.container(horizontal=True):
+        st.metric("接入状态", "未接入" if not client_wired else "已接入", border=True)
+        st.metric("上报开关", "试运行" if settings.euvd_dry_run else "真实上报", border=True)
+        st.metric("自动同步", "已开启" if settings.euvd_auto_sync else "已关闭", border=True)
+        st.metric("同步间隔", f"{settings.euvd_refresh_interval_hours} 小时", border=True)
 
-    with col2:
-        st.markdown("### 手动同步")
-        if st.button(":material/sync: 立即同步", type="primary"):
-            with st.spinner("Syncing with EUVD..."):
-                result = EUVDScheduler.trigger_refresh()
-            if result["success"]:
-                st.success(
-                    f"""
-                    **同步完成**
-                    - Vulnerabilities synced: {result["synced"]}
-                    - New vulnerabilities: {result["new_vulnerabilities"]}
-                    - Updated vulnerabilities: {result["updated_vulnerabilities"]}
-                    """
-                )
-            else:
-                st.error("同步失败，请重试。")
+    st.markdown("#### 接口地址")
+    st.markdown(
+        f"- 当前配置：`{settings.euvd_base_url}`" + ("　:orange-badge[占位地址]" if endpoints_are_placeholders else "")
+    )
+    st.caption("该地址来自 `EUVD_BASE_URL`。代码注释标注为占位值，接入时需替换为 ENISA 提供的正式地址。")
 
-    st.markdown("---")
-    st.markdown("### 今日 EUVD 漏洞 Top 10")
+    st.markdown("#### CRA 上报时限")
+    st.caption("以下时限来自 `.env`，是配置值而非从 EUVD 读取。")
+    with st.container(horizontal=True):
+        st.metric("被主动利用的漏洞", f"{settings.cra_report_exploited_within_hours} 小时", border=True)
+        st.metric("上报机构", settings.cra_reporting_authority, border=True)
+        st.metric("SBOM 格式", settings.cra_sbom_format, border=True)
 
-    top10 = TOP_EUVD_SAMPLE
-    crit_count = sum(1 for v in top10 if v["severity"] == "critical")
-    high_count = sum(1 for v in top10 if v["severity"] == "high")
-    exploited_count = sum(1 for v in top10 if v["exploited"])
-
-    s1, s2, s3, s4 = st.columns(4)
-    with s1:
-        st.markdown(
-            f'<div class="metric-card critical"><div class="metric-value">{crit_count}</div>'
-            '<div class="metric-label">Critical Today</div></div>',
-            unsafe_allow_html=True,
+    st.markdown("#### 接入后这里会显示什么")
+    st.markdown(
+        "\n".join(
+            [
+                "- 已同步的漏洞条目及其来源",
+                "- 与本次扫描结果匹配的已知漏洞",
+                "- 需要按 CRA 时限上报的条目及剩余时间",
+            ]
         )
-    with s2:
-        st.markdown(
-            f'<div class="metric-card warning"><div class="metric-value">{high_count}</div>'
-            '<div class="metric-label">High Today</div></div>',
-            unsafe_allow_html=True,
-        )
-    with s3:
-        st.markdown(
-            f'<div class="metric-card"><div class="metric-value">{len(top10)}</div>'
-            '<div class="metric-label">Total Reported</div></div>',
-            unsafe_allow_html=True,
-        )
-    with s4:
-        st.markdown(
-            f'<div class="metric-card info"><div class="metric-value">{exploited_count}</div>'
-            '<div class="metric-label">Actively Exploited</div></div>',
-            unsafe_allow_html=True,
-        )
-
-    for i, vuln in enumerate(top10, start=1):
-        cvss = vuln["cvss"]
-        cvss_color = "#dc2626" if cvss >= 9.0 else "#ea580c" if cvss >= 7.0 else "#d97706"
-        exploited_badge = ""
-        if vuln["exploited"]:
-            exploited_badge = (
-                '<span style="background:#dc2626;color:#fff;padding:2px 8px;'
-                'border-radius:4px;font-size:0.7rem;font-weight:700;margin-left:8px;">'
-                "ACTIVELY EXPLOITED</span>"
-            )
-
-        html = (
-            f'<div class="vuln-highlight">'
-            f'<div class="vuln-title">'
-            f'<span style="color: #fca5a5;">#{i}</span> '
-            f'<span class="vuln-severity {vuln["severity"]}">'
-            f"{vuln['severity'].upper()}</span> "
-            f"<span>{vuln['cve']}</span> "
-            f'<span style="background:{cvss_color};color:#fff;padding:2px 8px;'
-            f'border-radius:4px;font-size:0.75rem;font-weight:700;">'
-            f"CVSS {cvss}</span> {exploited_badge}"
-            f"</div>"
-            f'<div style="margin-top: 6px; font-weight: 600;">{vuln["title"]}</div>'
-            f'<div class="vuln-file">{vuln["product"]} ({vuln["vendor"]}) · '
-            f"{vuln['published']} · {vuln['cwe']}</div></div>"
-        )
-        st.markdown(html, unsafe_allow_html=True)
-
-    st.markdown("---")
-    st.markdown("### 同步历史")
-    if st.checkbox("查看同步日志", key="show_sync_log"):
-        if state["last_refresh"]:
-            st.markdown(f"Last sync: {state['last_refresh'].strftime('%Y-%m-%d %H:%M:%S')}")
-        else:
-            st.markdown("No syncs yet")
-        if state["next_refresh"]:
-            st.markdown(f"Next sync: {state['next_refresh'].strftime('%Y-%m-%d %H:%M:%S')}")
-        if state["refresh_count"] == 0:
-            st.info("No sync history yet. Click 'Sync Now' to start.")
-
-    st.markdown("---")
-    st.markdown("### 配置")
-    with st.expander("EUVD Settings"):
-        st.markdown(
-            """
-        **EU VD API Configuration**
-
-        The EU Vulnerability Database is maintained by ENISA (European Union Agency for Cybersecurity).
-
-        | Setting | Value |
-        |---------|-------|
-        | API Endpoint | `https://eu-vd.enisa.europa.eu/api/v1` |
-        | Sandbox | `https://sandbox.eu-vd.enisa.europa.eu/api/v1` |
-        | Sync Interval | 4 hours |
-        | Auto-sync | Enabled |
-
-        **CRA Reporting Deadlines:**
-        - Actively exploited vulnerabilities: **24 hours**
-        - Critical vulnerabilities: **72 hours**
-        - Other reportable vulnerabilities: **14 days**
-        """
-        )
-        st.text_input("API Key", value="••••••••••••", type="password", disabled=True)
-        st.text_input("Organization ID", value="CRA-AGENT-001", disabled=True)
+    )
 
 
 def render_roi() -> None:
@@ -1143,29 +619,16 @@ def render_roi() -> None:
     st.markdown("---")
     st.markdown("### 有效性分解")
 
-    col1, col2, col3, col4 = st.columns(4)
     breakdown = [
-        ("Detection", roi.detection_effectiveness, "success"),
-        ("Triage", roi.triage_effectiveness, "warning"),
-        ("Fix", roi.fix_effectiveness, "danger"),
-        ("Overall", roi.overall_effectiveness, "success"),
+        ("检测", roi.detection_effectiveness, "发现的问题占扫描规模的比例"),
+        ("评估", roi.triage_effectiveness, "完成 AI 定级的问题占比"),
+        ("修复", roi.fix_effectiveness, "尝试修复中成功的比例"),
+        ("综合", roi.overall_effectiveness, "以上三项的平均"),
     ]
-    for col, (label, value, bar_class) in zip([col1, col2, col3, col4], breakdown, strict=True):
+    for col, (label, value, help_text) in zip(st.columns(4), breakdown, strict=True):
         with col:
-            st.markdown(
-                f"""
-            <div class="premium-card">
-                <h4 style="margin: 0; color: #111827;">{label}</h4>
-                <div style="font-size: 1.6rem; font-weight: 700; color: #2563eb; margin: 8px 0;">
-                    {value * 100:.0f}%
-                </div>
-                <div class="custom-progress">
-                    <div class="custom-progress-bar {bar_class}" style="width: {value * 100:.0f}%;"></div>
-                </div>
-            </div>
-            """,
-                unsafe_allow_html=True,
-            )
+            st.metric(label, f"{value * 100:.0f}%", border=True, help=help_text)
+            st.progress(min(1.0, max(0.0, value)))
 
     st.markdown("---")
     st.markdown("### 节省工时")
@@ -1180,18 +643,10 @@ def render_roi() -> None:
     )
 
     st.markdown("### 价值构成")
-    st.markdown(
-        f"""
-    <div class="premium-card">
-        <h4 style="color: #059669;">Value Generated</h4>
-        <p>Time Savings: <strong>${roi.time_savings_value_usd:,.2f}</strong></p>
-        <p>Breach Prevention: <strong>${roi.breach_cost_avoided_usd:,.2f}</strong></p>
-        <hr>
-        <p style="font-size: 1.1rem;"><strong>Total: ${roi.total_value_usd:,.2f}</strong></p>
-    </div>
-    """,
-        unsafe_allow_html=True,
-    )
+    with st.container(border=True):
+        st.markdown(f"**节省工时价值**　${roi.time_savings_value_usd:,.2f}")
+        st.markdown(f"**风险规避价值**　${roi.breach_cost_avoided_usd:,.2f}")
+        st.markdown(f"**合计**　${roi.total_value_usd:,.2f}")
 
     st.markdown("---")
     st.markdown("### ROI 历史")
@@ -1210,7 +665,7 @@ def render_roi() -> None:
                     "Effectiveness": record["effectiveness"] * 100,
                 }
             )
-        st.dataframe(history_data, use_container_width=True)
+        st.dataframe(history_data, width="stretch", hide_index=True)
     else:
         st.info("No ROI history recorded yet.")
 
@@ -1434,7 +889,7 @@ print("Scan triggered successfully!")
 
     with col2:
         st.markdown(f"**Private Key Path:** `{settings.github_private_key_path}`")
-        st.markdown(f"**密钥文件：**{'存在' if settings.github_private_key_path.exists() else '不存在'}")
+        st.markdown(f"**密钥文件：** {'存在' if settings.github_private_key_path.exists() else '不存在'}")
 
 
 def render_settings() -> None:
@@ -1448,102 +903,93 @@ def render_settings() -> None:
 
     col1, col2 = st.columns(2)
 
-    with col1:
-        st.markdown(
-            f"""
-        <div class="premium-card">
-            <h4>Database Path</h4>
-            <code>{metrics_store.db_path}</code>
-            <p style="margin-top: 8px;">
-                Status: {"存在" if metrics_store.db_path.exists() else "未找到"}
-            </p>
-        </div>
-        """,
-            unsafe_allow_html=True,
-        )
+    with col1, st.container(border=True):
+        st.markdown("**数据库路径**")
+        st.code(str(metrics_store.db_path), language=None)
+        st.caption("状态：" + ("存在" if metrics_store.db_path.exists() else "未找到"))
 
     with col2:
         summary = metrics_store.get_dashboard_summary()
-        st.markdown(
-            f"""
-        <div class="premium-card">
-            <h4>Total Records</h4>
-            <p>Scans: <strong>{summary.total_scans}</strong></p>
-            <p>Findings: <strong>{summary.total_findings}</strong></p>
-            <p>Tickets: <strong>{summary.total_tickets}</strong></p>
-        </div>
-        """,
-            unsafe_allow_html=True,
-        )
+        with st.container(border=True):
+            st.markdown("**记录数**")
+            with st.container(horizontal=True):
+                st.metric("扫描", summary.total_scans, border=False)
+                st.metric("问题", summary.total_findings, border=False)
+                st.metric("工单", summary.total_tickets, border=False)
 
     st.markdown("---")
     st.markdown("### 配置")
 
-    st.markdown(
-        """
-    <div class="premium-card">
-        <h4>Environment Variables</h4>
-        <table style="width: 100%;">
-            <tr>
-                <th style="text-align: left; padding: 8px;">Variable</th>
-                <th style="text-align: left; padding: 8px;">Description</th>
-                <th style="text-align: left; padding: 8px;">Default</th>
-            </tr>
-            <tr>
-                <td style="padding: 8px;"><code>METRICS_DB_PATH</code></td>
-                <td style="padding: 8px;">Path to metrics database</td>
-                <td style="padding: 8px;"><code>./data/metrics.db</code></td>
-            </tr>
-            <tr>
-                <td style="padding: 8px;"><code>SUPPRESSION_DB_PATH</code></td>
-                <td style="padding: 8px;">Path to suppression database</td>
-                <td style="padding: 8px;"><code>./data/suppressions.db</code></td>
-            </tr>
-            <tr>
-                <td style="padding: 8px;"><code>GIT_REPO_PATH</code></td>
-                <td style="padding: 8px;">Path to monitored repository</td>
-                <td style="padding: 8px;"><code>./target-repo</code></td>
-            </tr>
-            <tr>
-                <td style="padding: 8px;"><code>JIRA_BASE_URL</code></td>
-                <td style="padding: 8px;">Jira instance URL</td>
-                <td style="padding: 8px;">-</td>
-            </tr>
-            <tr>
-                <td style="padding: 8px;"><code>OPENAI_API_KEY</code></td>
-                <td style="padding: 8px;">OpenAI API key</td>
-                <td style="padding: 8px;">-</td>
-            </tr>
-        </table>
-    </div>
-    """,
-        unsafe_allow_html=True,
+    st.dataframe(
+        [
+            {"变量": "METRICS_DB_PATH", "说明": "看板数据库路径", "默认": "./data/metrics.db"},
+            {"变量": "SUPPRESSION_DB_PATH", "说明": "抑制规则数据库路径", "默认": "./data/suppressions.db"},
+            {"变量": "GIT_REPO_PATH", "说明": "被监控仓库路径", "默认": "./target-repo"},
+            {"变量": "SCANNERS_ENABLED", "说明": "启用的扫描器", "默认": "dependency,sast,secrets"},
+            {"变量": "SEVERITY_THRESHOLD", "说明": "上报的严重度门槛", "默认": "medium"},
+            {"变量": "LLM_PROVIDER", "说明": "LLM 提供方", "默认": "openai"},
+            {"变量": "LLM_SESSION_ID", "说明": "会话标识（部分网关要求）", "默认": "自动生成"},
+            {"变量": "JIRA_PROJECT_KEY", "说明": "工单建到哪个项目", "默认": "CRA"},
+            {"变量": "JIRA_ISSUE_TYPE", "说明": "工单类型（随站点语言）", "默认": "Bug"},
+            {"变量": "JIRA_COMPONENT", "说明": "组件，留空则不带", "默认": "Security"},
+            {"变量": "EUVD_BASE_URL", "说明": "EUVD 接口地址（当前为占位值）", "默认": "enisa 占位地址"},
+        ],
+        width="stretch",
+        hide_index=True,
     )
 
     st.markdown("---")
     st.markdown("### 操作")
 
-    col1, col2, col3 = st.columns(3)
+    if st.button(":material/refresh: 刷新数据"):
+        st.cache_resource.clear()
+        st.rerun()
 
-    with col1:
-        if st.button(":material/refresh: 刷新数据"):
-            st.cache_resource.clear()
-            st.rerun()
+    st.markdown("#### 导出")
+    st.caption("导出当前数据库里的问题清单，可用于归档或交给他人复核。")
 
-    with col2:
-        if st.button(":material/description: 生成报告"):
-            st.info("Report generation coming soon...")
+    findings = metrics_store.get_findings(limit=10000)
+    if not findings:
+        st.caption("暂无数据可导出。")
+    else:
+        frame = pd.DataFrame(
+            [
+                {
+                    "finding_id": f.finding_id,
+                    "vuln_id": f.vuln_id or "",
+                    "scanner": f.scanner,
+                    "severity": f.severity,
+                    "file_path": f.file_path,
+                    "detected_at": f.detected_at.isoformat() if f.detected_at else "",
+                    "ticket_key": f.ticket_key or "",
+                    "pr_url": f.pr_url or "",
+                    "suppressed": f.suppressed,
+                }
+                for f in findings
+            ]
+        )
 
-    with col3:
-        if st.button(":material/delete: 清除缓存"):
-            st.cache_resource.clear()
-            st.success("Cache cleared!")
+        cols = st.columns(2)
+        with cols[0]:
+            st.download_button(
+                ":material/download: 下载 CSV",
+                data=frame.to_csv(index=False).encode("utf-8-sig"),
+                file_name="cra-findings.csv",
+                mime="text/csv",
+                width="stretch",
+            )
+        with cols[1]:
+            st.download_button(
+                ":material/download: 下载 JSON",
+                data=frame.to_json(orient="records", force_ascii=False, indent=2).encode("utf-8"),
+                file_name="cra-findings.json",
+                mime="application/json",
+                width="stretch",
+            )
 
 
 def main() -> None:
     """Main dashboard entry point."""
-    EUVDScheduler.init_auto_refresh()
-
     page = render_sidebar()
 
     if page == "console":

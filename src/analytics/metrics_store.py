@@ -544,6 +544,10 @@ class MetricsStore:
             fix_success_rate=fix_success_rate,
             avg_time_to_fix_seconds=avg_fix_time,
             prs_created=prs_created,
+            # Was left at its default 0.0, so the ROI page's triage figure was
+            # structurally always 0% however much the agent triaged. Share of
+            # findings that came back with an assessment.
+            auto_triage_accuracy=(triaged / total_findings) if total_findings else 0.0,
         )
 
     def get_dashboard_summary(self) -> DashboardSummary:
