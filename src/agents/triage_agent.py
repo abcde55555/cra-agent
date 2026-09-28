@@ -9,7 +9,8 @@ This agent uses LLM reasoning to:
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from enum import StrEnum
+from typing import TYPE_CHECKING, Any
 
 from src.core.models import (
     CRARelevance,
@@ -168,39 +169,111 @@ class TriageAgent:
     def _parse_triage_response(self, response: dict) -> TriageResult:
         """Parse LLM response into TriageResult.
 
+        Each field is coerced independently: an unknown enum value from the
+        model costs that one field, not the whole assessment. The model's
+        severity and reasoning are worth keeping even when it also invents a
+        CRA section name, so parsing must not be all-or-nothing.
+
         Args:
             response: LLM JSON response.
 
         Returns:
             Parsed TriageResult.
         """
+        default = self._default_triage_result()
+
+        severity = self._coerce_enum(response.get("severity"), Severity, default.severity, "severity")
+        exploitability = self._coerce_enum(
+            response.get("exploitability"),
+            Exploitability,
+            default.exploitability,
+            "exploitability",
+        )
+        recommended_action = self._coerce_enum(
+            response.get("recommended_action"),
+            RecommendedAction,
+            default.recommended_action,
+            "recommended_action",
+        )
+
+        cra_relevance_raw = response.get("cra_relevance", ["none"])
+        if isinstance(cra_relevance_raw, str):
+            cra_relevance_raw = [cra_relevance_raw]
+        if not isinstance(cra_relevance_raw, list):
+            cra_relevance_raw = ["none"]
+        cra_relevance = [
+            self._coerce_enum(item, CRARelevance, CRARelevance.NONE, "cra_relevance") for item in cra_relevance_raw
+        ] or [CRARelevance.NONE]
+
+        reasoning = response.get("reasoning") or default.reasoning
+        fix_suggestion = response.get("fix_suggestion")
+
         try:
-            severity = Severity(response.get("severity", "medium"))
-            exploitability = Exploitability(response.get("exploitability", "possible"))
+            confidence = min(max(float(response.get("confidence", default.confidence)), 0.0), 1.0)
+        except (TypeError, ValueError):
+            logger.warning("Non-numeric confidence", value=response.get("confidence"))
+            confidence = default.confidence
 
-            cra_relevance_raw = response.get("cra_relevance", ["none"])
-            if isinstance(cra_relevance_raw, str):
-                cra_relevance_raw = [cra_relevance_raw]
-            cra_relevance = [CRARelevance(cr) for cr in cra_relevance_raw]
+        return TriageResult(
+            severity=severity,
+            exploitability=exploitability,
+            cra_relevance=cra_relevance,
+            recommended_action=recommended_action,
+            reasoning=reasoning,
+            fix_suggestion=fix_suggestion,
+            confidence=confidence,
+        )
 
-            recommended_action = RecommendedAction(response.get("recommended_action", "investigate"))
-            reasoning = response.get("reasoning", "No reasoning provided")
-            fix_suggestion = response.get("fix_suggestion")
-            confidence = float(response.get("confidence", 0.5))
+    def _coerce_enum(
+        self,
+        raw: object,
+        enum_cls: type[StrEnum],
+        fallback: StrEnum,
+        field: str,
+    ) -> Any:
+        """Map one raw LLM value onto an enum member.
 
-            return TriageResult(
-                severity=severity,
-                exploitability=exploitability,
-                cra_relevance=cra_relevance,
-                recommended_action=recommended_action,
-                reasoning=reasoning,
-                fix_suggestion=fix_suggestion,
-                confidence=confidence,
-            )
+        Tolerates the shapes the model actually returns: different casing,
+        separators, a value wrapped in padding, or several identifiers run
+        together ("annex_i_section_1_section_2").
 
-        except Exception as e:
-            logger.warning("Failed to parse triage response", error=str(e))
-            return self._default_triage_result()
+        Args:
+            raw: Value from the LLM response.
+            enum_cls: Enum to coerce into.
+            fallback: Member to use when nothing matches.
+            field: Field name, for logging.
+
+        Returns:
+            A member of enum_cls.
+        """
+        if raw is None:
+            return fallback
+        if isinstance(raw, enum_cls):
+            return raw
+        if not isinstance(raw, str):
+            logger.warning("Unexpected type for triage field", field=field, value=str(raw))
+            return fallback
+
+        key = raw.strip().lower().replace("-", "_").replace(" ", "_")
+        try:
+            return enum_cls(key)
+        except ValueError:
+            pass
+
+        # The model sometimes concatenates section names; take the first known
+        # member that appears in the raw value rather than discarding it.
+        for member in enum_cls:
+            if member.value in key and member.value != "none":
+                logger.warning(
+                    "Approximated triage enum value",
+                    field=field,
+                    returned=raw,
+                    using=member.value,
+                )
+                return member
+
+        logger.warning("Unknown triage enum value", field=field, returned=raw)
+        return fallback
 
     def _default_triage(self, finding: Finding) -> TriageResult:
         """Generate default triage when LLM fails.
