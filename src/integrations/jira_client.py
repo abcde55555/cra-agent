@@ -11,11 +11,12 @@ from __future__ import annotations
 
 import base64
 import re
+import ssl
 from typing import Any
 
 import httpx
 
-from src.utils.http import proxy_from_environment
+from src.utils.http import describe_error, proxy_from_environment
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -182,6 +183,55 @@ def _as_adf(value: Any) -> Any:
     return value
 
 
+class _RetryingAsyncClient(httpx.AsyncClient):
+    """AsyncClient that retries transient transport failures.
+
+    Jira and the proxy in front of it drop connections often enough that a
+    single attempt loses the work — one run lost a ticket to "Server
+    disconnected without sending a response". Retries are limited to requests
+    that are safe to repeat: idempotent methods, which HTTP allows to be
+    replayed, plus POST only when the connection could not be established at
+    all, so a request that may already have been applied is never sent twice.
+    """
+
+    # Set by JiraClient after construction; class-level so send() always finds
+    # it regardless of how the client was built.
+    max_attempts: int = 3
+
+    async def send(self, request: httpx.Request, **kwargs: Any) -> httpx.Response:
+        from tenacity import AsyncRetrying, retry_if_exception, stop_after_attempt, wait_exponential
+
+        idempotent = request.method in ("GET", "HEAD", "PUT", "DELETE", "OPTIONS")
+
+        def is_retryable(exc: BaseException) -> bool:
+            if not isinstance(exc, (httpx.HTTPError, ssl.SSLError, ConnectionError, TimeoutError)):
+                return False
+            if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+                # Never reached the server, so replaying cannot duplicate work.
+                return True
+            # A request that may already have been applied is only retried when
+            # HTTP allows it to be replayed.
+            return idempotent
+
+        async for attempt in AsyncRetrying(
+            stop=stop_after_attempt(self.max_attempts),
+            wait=wait_exponential(multiplier=1, min=2, max=30),
+            retry=retry_if_exception(is_retryable),
+            reraise=True,
+            before_sleep=lambda info: logger.warning(
+                "Retrying Jira request",
+                method=request.method,
+                url=str(request.url),
+                attempt=info.attempt_number,
+                error=str(info.outcome.exception()) if info.outcome else "",
+            ),
+        ):
+            with attempt:
+                return await super().send(request, **kwargs)
+
+        raise RuntimeError("unreachable: AsyncRetrying either returns or raises")
+
+
 class JiraClient:
     """Async Jira REST API client.
 
@@ -194,6 +244,7 @@ class JiraClient:
         email: str,
         api_token: str,
         timeout: float = 30.0,
+        max_attempts: int = 3,
     ) -> None:
         """Initialize the Jira client.
 
@@ -202,6 +253,8 @@ class JiraClient:
             email: User email for authentication.
             api_token: API token for authentication.
             timeout: Request timeout in seconds.
+            max_attempts: Attempts per request before giving up, for transient
+                transport failures only.
         """
         self.base_url = base_url.rstrip("/")
         self.email = email
@@ -213,6 +266,7 @@ class JiraClient:
         auth_bytes = base64.b64encode(auth_string.encode()).decode()
         self._auth_header = f"Basic {auth_bytes}"
 
+        self._max_attempts = max_attempts
         self._client: httpx.AsyncClient | None = None
 
         logger.info("Jira client initialized", base_url=base_url)
@@ -230,7 +284,7 @@ class JiraClient:
             if proxy:
                 logger.info("Using proxy for Jira", proxy=proxy)
 
-            self._client = httpx.AsyncClient(
+            self._client = _RetryingAsyncClient(
                 base_url=self.base_url,
                 headers={
                     "Authorization": self._auth_header,
@@ -244,6 +298,7 @@ class JiraClient:
                 proxy=proxy,
                 trust_env=not proxy,
             )
+            self._client.max_attempts = self._max_attempts
         return self._client
 
     async def close(self) -> None:
@@ -336,6 +391,16 @@ class JiraClient:
                 "Failed to create Jira issue",
                 status=e.response.status_code,
                 error=e.response.text,
+            )
+            raise
+        except httpx.HTTPError as e:
+            # A transport failure (proxy, TLS, dropped connection) never gets a
+            # response, so it must be reported here too — otherwise it surfaces
+            # further up with no detail at all.
+            logger.error(
+                "Failed to reach Jira while creating an issue",
+                project=project_key,
+                error=describe_error(e),
             )
             raise
 

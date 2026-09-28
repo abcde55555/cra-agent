@@ -12,6 +12,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from src.core.models import JiraTicket, TriagedFinding
+from src.utils.http import describe_error
 from src.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -110,7 +111,11 @@ class JiraAgent:
             return ticket
 
         except Exception as e:
-            logger.error("Failed to create Jira ticket", finding_id=finding.id, error=str(e))
+            logger.error(
+                "Failed to create Jira ticket",
+                finding_id=finding.id,
+                error=describe_error(e),
+            )
             # Return a placeholder ticket
             return JiraTicket(
                 key="FAILED",

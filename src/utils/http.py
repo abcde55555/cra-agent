@@ -21,3 +21,27 @@ def proxy_from_environment() -> str | None:
         if value:
             return value
     return None
+
+
+def describe_error(error: BaseException) -> str:
+    """Render an exception readably for a log line.
+
+    httpx raises several errors whose str() is empty — a ConnectError caused by
+    a proxy or TLS failure stringifies to "" — which leaves logs reading
+    "error=" with nothing after it. Fall back to the type name, and include the
+    URL when the exception carries one.
+
+    Args:
+        error: The exception to describe.
+
+    Returns:
+        A non-empty description of the failure.
+    """
+    message = str(error).strip()
+    parts = [f"{type(error).__name__}: {message}" if message else type(error).__name__]
+
+    request = getattr(error, "request", None)
+    if request is not None:
+        parts.append(f"({request.method} {request.url})")
+
+    return " ".join(parts)
