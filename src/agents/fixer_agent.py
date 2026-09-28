@@ -121,12 +121,22 @@ class FixerAgent:
             branch_name = f"{self.branch_prefix}{finding.id[:8]}"
             await self.git_client.create_branch(branch_name)
 
-            # Apply the fix
-            await self.git_client.apply_fix(
+            # Apply the fix. apply_fix reports whether it replaced anything, so
+            # a no-op must stop here — committing and opening a pull request
+            # without a change would produce an empty diff.
+            applied = await self.git_client.apply_fix(
                 file_path=finding.file_path,
-                old_code=finding.code_snippet,
+                old_code=self._code_at_location(finding),
                 new_code=fix_result["fixed_code"],
             )
+            if not applied:
+                return Action(
+                    action_type=ActionType.FIX,
+                    description=f"Failed to apply fix for {finding.id}",
+                    details={"finding_id": finding.id, "error": "Fix did not apply", "branch": branch_name},
+                    success=False,
+                    error="The generated fix did not match the code at the finding's location",
+                )
 
             # Commit the fix
             commit_message = f"fix: {finding.title}\n\nFixes: {finding.vuln_id or finding.id}"
@@ -135,12 +145,36 @@ class FixerAgent:
 
             await self.git_client.commit(commit_message)
 
-            # Push and create PR
+            # Push the branch and open a pull request. Both can fail without
+            # the local edit having failed, so the action's success reflects
+            # whether the change actually reached a pull request — reporting
+            # success here would hide a lost fix behind a green result.
             pr_url = await self.git_client.create_pull_request(
                 branch_name=branch_name,
                 title=f"Fix: {finding.title}",
                 body=self._build_pr_description(finding, fix_result, jira_ticket),
             )
+
+            details = {
+                "finding_id": finding.id,
+                "branch": branch_name,
+                "pr_url": pr_url,
+                "explanation": fix_result.get("explanation", ""),
+            }
+
+            if not pr_url:
+                logger.error(
+                    "Fix applied locally but no pull request was opened",
+                    finding_id=finding.id,
+                    branch=branch_name,
+                )
+                return Action(
+                    action_type=ActionType.FIX,
+                    description=f"Applied a fix for {finding.id} but opened no pull request",
+                    details=details,
+                    success=False,
+                    error="The branch was not pushed, so no pull request was opened",
+                )
 
             logger.info(
                 "Fix applied successfully",
@@ -152,12 +186,7 @@ class FixerAgent:
             return Action(
                 action_type=ActionType.FIX,
                 description=f"Fixed {finding.vuln_id or finding.id} in {finding.file_path}",
-                details={
-                    "finding_id": finding.id,
-                    "branch": branch_name,
-                    "pr_url": pr_url,
-                    "explanation": fix_result.get("explanation", ""),
-                },
+                details=details,
                 success=True,
             )
 
@@ -249,6 +278,48 @@ class FixerAgent:
         """
         suffix = PurePosixPath(file_path).suffix.lower()
         return EXTENSION_TO_LANGUAGE.get(suffix, "text")
+
+    def _code_at_location(self, finding: TriagedFinding) -> str:
+        """Return the file's actual code at the finding's location.
+
+        `code_snippet` cannot be used as the replacement target: the secrets
+        scanner masks the secret inside it, so it never matches the file, and
+        other scanners may truncate it. Reading the line range from the working
+        tree gives the text that is really there.
+
+        Args:
+            finding: The finding to locate.
+
+        Returns:
+            The code at the finding's line range, or its snippet when the
+            location is unknown.
+        """
+        if finding.line_start < 1:
+            return finding.code_snippet
+
+        try:
+            lines = (self.repo_path / finding.file_path).read_text().splitlines()
+        except OSError as e:
+            logger.warning(
+                "Cannot read file for fix, falling back to the finding's snippet",
+                file=finding.file_path,
+                error=str(e),
+            )
+            return finding.code_snippet
+
+        end = max(finding.line_end, finding.line_start)
+        selected = lines[finding.line_start - 1 : end]
+
+        if not selected:
+            logger.warning(
+                "Finding location is outside the file, falling back to its snippet",
+                file=finding.file_path,
+                line=finding.line_start,
+                file_lines=len(lines),
+            )
+            return finding.code_snippet
+
+        return "\n".join(selected)
 
     def _build_pr_description(
         self,
