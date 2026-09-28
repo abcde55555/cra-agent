@@ -10,6 +10,7 @@ Provides high-level methods for:
 from __future__ import annotations
 
 import asyncio
+import base64
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -210,8 +211,28 @@ class GitClient:
 
                     token = await self.github_client._get_installation_token()
                     owner, repo = slug
-                    url = f"https://x-access-token:{token}@github.com/{owner}/{repo}.git"
-                    self.repo.git.push(url, f"{branch}:{branch}")
+
+                    # The token travels in a one-off request header, not in the
+                    # URL. A token embedded in the URL gets written to the
+                    # credential store by git's helper, leaving a live
+                    # credential in a plaintext file — and that stale entry,
+                    # which is scoped to one repository and expires within the
+                    # hour, then hijacks later pushes to other repositories.
+                    #
+                    # The header is passed through GIT_CONFIG_* environment
+                    # variables rather than `-c`, which would put the token in
+                    # the process command line where `ps` can read it.
+                    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+                    env = {
+                        "GIT_CONFIG_COUNT": "1",
+                        "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+                        "GIT_CONFIG_VALUE_0": f"Authorization: Basic {basic}",
+                    }
+                    with self.repo.git.custom_environment(**env):
+                        self.repo.git.push(
+                            f"https://github.com/{owner}/{repo}.git",
+                            f"{branch}:{branch}",
+                        )
                 else:
                     self.repo.git.push(self.remote_name, branch)
 
