@@ -242,7 +242,10 @@ class JiraAgent:
             f"*Severity*: {finding.triage.severity.value}",
             f"*Exploitability*: {finding.triage.exploitability.value}",
             f"*Scanner*: {finding.scanner}",
-            f"*File*: {{code}}{finding.file_path}{{code}}",
+            # Inline monospace is {{...}} in Jira wiki markup. {code} is the
+            # *block* macro, and using it inline leaves the markers visible as
+            # literal text — visible in CRA-12, filed before this was fixed.
+            f"*File*: {{{{{finding.file_path}}}}}",
             f"*Lines*: {finding.line_start}-{finding.line_end}",
             "",
             "h3. Description",
