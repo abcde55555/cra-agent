@@ -14,7 +14,10 @@ import os
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
+import altair as alt
+import pandas as pd
 import streamlit as st
 
 # Add project root to path
@@ -25,11 +28,26 @@ from src.analytics.models import ROIMetrics
 
 # Page config
 st.set_page_config(
-    page_title="CRA-AGENT | Security Dashboard",
-    page_icon="🛡️",
+    page_title="CRA-AGENT | 合规看板",
+    page_icon=":material/shield:",
     layout="wide",
     initial_sidebar_state="expanded",
 )
+
+# Navigation entries: (icon, label, key). Dispatch is by key, so renaming a
+# label cannot silently break routing the way matching on the rendered string
+# does. Material Symbols rather than emoji — the icon set is what Streamlit
+# itself uses, so the navigation reads as part of the app instead of pasted on.
+PAGES: list[tuple[str, str, str]] = [
+    (":material/tune:", "控制台", "console"),
+    (":material/insights:", "总览", "overview"),
+    (":material/history:", "扫描记录", "scans"),
+    (":material/bug_report:", "漏洞发现", "findings"),
+    (":material/public:", "EUVD 同步", "euvd"),
+    (":material/code:", "GitHub", "github"),
+    (":material/savings:", "ROI 与指标", "roi"),
+    (":material/settings:", "设置", "settings"),
+]
 
 PREMIUM_CSS = """
 <style>
@@ -72,18 +90,7 @@ PREMIUM_CSS = """
         color: #374151;
     }
 
-    .sidebar-logo {
-        text-align: center;
-        padding: 12px 0;
-    }
 
-    .sidebar-section {
-        background: #f9fafb;
-        border: 1px solid #e5e7eb;
-        border-radius: 10px;
-        padding: 12px 14px;
-        margin: 8px 0;
-    }
 
     /* Premium metric cards — white with color-coded top border */
     .metric-card {
@@ -123,13 +130,7 @@ PREMIUM_CSS = """
         margin-top: 6px;
     }
 
-    .metric-delta {
-        font-size: 0.85rem;
-        margin-top: 6px;
-    }
 
-    .metric-delta.positive { color: #10b981; }
-    .metric-delta.negative { color: #ef4444; }
 
     /* Status indicators */
     .status-badge {
@@ -219,18 +220,7 @@ PREMIUM_CSS = """
     }
 
     /* Standalone severity badges (e.g. EUVD top 10 list) */
-    .severity-critical, .severity-high, .severity-medium, .severity-low {
-        color: white;
-        padding: 3px 10px;
-        border-radius: 6px;
-        font-weight: 700;
-        font-size: 0.7rem;
-    }
 
-    .severity-critical { background: #dc2626; }
-    .severity-high { background: #ea580c; }
-    .severity-medium { background: #d97706; }
-    .severity-low { background: #0284c7; }
 
     /* Premium / content cards */
     .premium-card {
@@ -318,26 +308,8 @@ PREMIUM_CSS = """
     }
 
     /* Header styling */
-    .dashboard-header {
-        background: #ffffff;
-        border-radius: 12px;
-        padding: 14px 20px;
-        margin-bottom: 12px;
-        border: 1px solid #e5e7eb;
-    }
 
-    .dashboard-header h1 {
-        color: #111827;
-        font-size: 1.5rem;
-        font-weight: 700;
-        margin: 0;
-    }
 
-    .dashboard-header p {
-        color: #6b7280;
-        margin: 4px 0 0 0;
-        font-size: 0.9rem;
-    }
 
     h1 { margin: 0 0 0.5rem 0; }
     h2 { margin: 0 0 0.4rem 0; }
@@ -504,38 +476,143 @@ def get_metrics_store() -> MetricsStore:
     return MetricsStore(db_path)
 
 
+# =============================================================================
+# Charts
+# =============================================================================
+
+# Severity colors for charts, chosen mid-tone so they stay legible on both the
+# light and the dark ground. Markdown badges elsewhere use Streamlit's named
+# colors, which follow the theme; an Altair scale cannot.
+SEVERITY_COLORS = {
+    "critical": "#d92d20",
+    "high": "#e26a0d",
+    "medium": "#c2900a",
+    "low": "#2e90fa",
+    "info": "#667085",
+}
+
+
+def ticket_url(key: str | None) -> str:
+    """Build a Jira browse URL for a ticket key, or "" when there is none."""
+    if not key or key == "FAILED":
+        return ""
+    from config.settings import get_settings
+
+    base = get_settings().jira_base_url.rstrip("/")
+    return f"{base}/browse/{key}" if base else ""
+
+
+def severity_badge(severity: str) -> str:
+    """Render a severity as a theme-coloured inline badge."""
+    color = {
+        "critical": "red",
+        "high": "orange",
+        "medium": "yellow",
+        "low": "blue",
+    }.get(severity.lower(), "gray")
+    return f":{color}-badge[{severity.upper()}]"
+
+
+def format_time(value: Any) -> str:
+    """Render a stored timestamp readably, or the raw value if unparseable.
+
+    Timestamps come back from SQLite as ISO strings and were previously shown
+    verbatim, microseconds and all.
+    """
+    if not value:
+        return "未知"
+    text = str(value)
+    try:
+        return datetime.fromisoformat(text).strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return text[:16]
+
+
+def bar_chart(
+    data: dict[str, int],
+    *,
+    height: int = 200,
+    severity: bool = False,
+) -> None:
+    """Draw a horizontal bar chart with the value beside each bar.
+
+    Horizontal because every one of these charts labels its categories —
+    "Critical", "Tickets", "Manual Fixes" — and those read along the y axis
+    instead of rotated under a vertical one. Values are printed directly, so
+    the reader does not have to estimate from an axis.
+
+    Colors come from the theme: no scale range is set, so Streamlit supplies
+    its categorical palette. `severity=True` orders the categories critical →
+    info, and the theme's palette is defined in that order, so the most severe
+    bar takes the alarm color rather than whichever happened to be first.
+
+    Args:
+        data: Category to value. Insertion order is kept unless severity.
+        height: Chart height in pixels.
+        severity: Treat keys as severity levels and order them by severity.
+    """
+    if not data:
+        st.caption("暂无数据。")
+        return
+
+    order = list(data)
+    if severity:
+        order = [k for k in ("critical", "high", "medium", "low", "info") if k in data]
+
+    rows = [{"category": k, "value": data[k]} for k in order]
+    frame = pd.DataFrame(rows)
+
+    base = alt.Chart(frame).encode(
+        y=alt.Y("category:N", sort=order, title=None, axis=alt.Axis(labelPadding=6)),
+        x=alt.X("value:Q", title=None, axis=alt.Axis(grid=True, tickCount=5, format="d")),
+    )
+
+    bars = base.mark_bar(size=16, cornerRadiusEnd=3, tooltip=True)
+    if severity:
+        # Colour carries the severity ranking here, so the theme's palette is
+        # applied per category — it is defined in severity order, putting the
+        # alarm colour on the most severe bar.
+        bars = bars.encode(
+            color=alt.Color(
+                "category:N",
+                scale=alt.Scale(
+                    domain=order,
+                    range=[SEVERITY_COLORS.get(c, "#667085") for c in order],
+                ),
+                legend=None,
+            )
+        )
+    # Without an explicit colour Altair uses a single themed fill. Colouring
+    # ordinary categories from the same palette would paint "scans" red, which
+    # reads as a warning where there is none.
+
+    # Value labels sit just past the bar end. Padding the x domain keeps the
+    # longest label from being clipped by the plot edge.
+    top = frame["value"].max() if len(frame) else 0
+    labels = base.mark_text(align="left", dx=5, fontSize=11, color="#5c6670").encode(
+        x=alt.X("value:Q", scale=alt.Scale(domain=[0, (top or 1) * 1.18])),
+        text=alt.Text("value:Q", format="d"),
+    )
+
+    st.altair_chart((bars + labels).properties(height=height), width="stretch")
+
+
 def render_sidebar() -> str:
     """Render premium sidebar navigation."""
-    st.sidebar.markdown(
-        """
-    <div class="sidebar-logo">
-        <div style="font-size: 2.2rem;">🛡️</div>
-        <div style="font-size: 1.2rem; font-weight: 700; color: #111827; margin-top: 6px;">
-            CRA-AGENT
-        </div>
-        <div style="font-size: 0.7rem; color: #6b7280; text-transform: uppercase; letter-spacing: 1px;">
-            Security Dashboard
-        </div>
-    </div>
-    """,
-        unsafe_allow_html=True,
-    )
-    st.sidebar.markdown("---")
+    # Native markdown rather than an HTML block: Material icon shortcodes are
+    # only expanded in markdown, so ":material/shield:" inside raw HTML renders
+    # as literal text.
+    st.sidebar.markdown("## :material/shield: CRA-AGENT")
+    st.sidebar.caption("CRA 合规自动化")
+    st.sidebar.space("small")
 
-    page = st.sidebar.radio(
-        "Navigation",
-        [
-            "🎛️ 控制台",
-            "📊 Overview",
-            "🔍 Scans",
-            "⚠️ Findings",
-            "🇪🇺 EUVD Sync",
-            "🐙 GitHub",
-            "💰 ROI & Metrics",
-            "⚙️ Settings",
-        ],
+    selected = st.sidebar.radio(
+        "导航",
+        [f"{icon} {label}" for icon, label, _ in PAGES],
         index=0,
+        label_visibility="collapsed",
     )
+    page = next(key for icon, label, key in PAGES if f"{icon} {label}" == selected)
 
     st.sidebar.markdown("---")
 
@@ -571,156 +648,98 @@ def render_sidebar() -> str:
     st.sidebar.markdown("### 🇪🇺 EUVD Sync")
     euvd_state = EUVDScheduler.get_state()
     if euvd_state["last_status"] == "syncing":
-        st.sidebar.markdown("🔄 **Syncing...**")
+        st.sidebar.markdown("**同步中…**")
     elif euvd_state["last_status"] == "completed":
-        st.sidebar.markdown(f"✅ **Synced** ({euvd_state['vulnerabilities_synced']} vulns)")
+        st.sidebar.markdown(f"**已同步**（{euvd_state['vulnerabilities_synced']} 条漏洞）")
     else:
-        st.sidebar.markdown("⏳ **Waiting**")
+        st.sidebar.markdown("**等待中**")
     st.sidebar.markdown(f"Next sync: `{EUVDScheduler.get_countdown()}`")
 
     return page
 
 
 def render_overview() -> None:
-    """Render premium overview dashboard."""
-    st.markdown(
-        """
-    <div class="dashboard-header">
-        <h1>📊 Security Dashboard</h1>
-        <p>Real-time vulnerability management and compliance monitoring</p>
-    </div>
-    """,
-        unsafe_allow_html=True,
-    )
+    """Render the overview dashboard."""
+    st.title("总览")
+    st.caption("漏洞发现、处置与修复的实时状态。")
 
     metrics_store = get_metrics_store()
     summary = metrics_store.get_dashboard_summary()
 
-    status_class = "success" if summary.agent_status == "running" else "critical"
-
-    col1, col2, col3, col4, col5 = st.columns(5)
-
-    with col1:
-        st.markdown(
-            f"""
-        <div class="metric-card {status_class}">
-            <div class="metric-value">{summary.agent_status.title()}</div>
-            <div class="metric-label">Agent Status</div>
-        </div>
-        """,
-            unsafe_allow_html=True,
+    # A horizontal container rather than five fixed columns: it wraps to fewer
+    # per row on a narrow window instead of squeezing every card.
+    with st.container(horizontal=True):
+        st.metric(
+            "Agent",
+            "运行中" if summary.agent_status == "running" else "已停止",
+            border=True,
         )
+        st.metric("发现问题", summary.total_findings, border=True)
+        st.metric("处置有效率", f"{summary.overall_effectiveness * 100:.0f}%", border=True)
+        st.metric("节省工时", f"{summary.time_saved_hours:.1f}h", border=True)
+        st.metric("已合并 PR", summary.total_prs_merged, border=True)
 
-    with col2:
-        st.markdown(
-            f"""
-        <div class="metric-card">
-            <div class="metric-value">{summary.total_findings}</div>
-            <div class="metric-label">Total Findings</div>
-            <div class="metric-delta positive">+{summary.findings_today} today</div>
-        </div>
-        """,
-            unsafe_allow_html=True,
-        )
+    st.caption(f"其中今日新增 {summary.findings_today} 条，本周 {summary.findings_this_week} 条。")
 
-    with col3:
-        st.markdown(
-            f"""
-        <div class="metric-card info">
-            <div class="metric-value">{summary.overall_effectiveness * 100:.0f}%</div>
-            <div class="metric-label">Effectiveness</div>
-        </div>
-        """,
-            unsafe_allow_html=True,
-        )
-
-    with col4:
-        st.markdown(
-            f"""
-        <div class="metric-card success">
-            <div class="metric-value">{summary.time_saved_hours:.1f}h</div>
-            <div class="metric-label">Time Saved</div>
-        </div>
-        """,
-            unsafe_allow_html=True,
-        )
-
-    with col5:
-        st.markdown(
-            f"""
-        <div class="metric-card warning">
-            <div class="metric-value">{summary.total_prs_merged}</div>
-            <div class="metric-label">PRs Merged</div>
-        </div>
-        """,
-            unsafe_allow_html=True,
-        )
-
-    st.markdown("---")
-
-    st.subheader("📈 Today's Activity")
+    st.subheader("活动")
     col1, col2 = st.columns(2)
 
     with col1:
-        st.markdown("### 📈 Today's Activity")
-        today_data = {
-            "Scans": summary.scans_today,
-            "Findings": summary.findings_today,
-            "Tickets": summary.tickets_today,
-            "Fixes": summary.fixes_today,
-        }
-        st.bar_chart(today_data)
+        st.markdown("**今日**")
+        bar_chart(
+            {
+                "扫描": summary.scans_today,
+                "发现": summary.findings_today,
+                "建单": summary.tickets_today,
+                "修复": summary.fixes_today,
+            },
+            height=170,
+        )
 
     with col2:
-        st.markdown("### 📊 This Week")
-        week_data = {
-            "Scans": summary.scans_this_week,
-            "Findings": summary.findings_this_week,
-            "Tickets": summary.tickets_this_week,
-            "Fixes": summary.fixes_this_week,
-        }
-        st.bar_chart(week_data)
+        st.markdown("**本周**")
+        bar_chart(
+            {
+                "扫描": summary.scans_this_week,
+                "发现": summary.findings_this_week,
+                "建单": summary.tickets_this_week,
+                "修复": summary.fixes_this_week,
+            },
+            height=170,
+        )
 
     st.markdown("---")
 
-    st.markdown("### 🔥 Recent Vulnerabilities")
+    st.markdown("### 最近漏洞")
     if summary.recent_findings:
         for finding in summary.recent_findings[:5]:
             severity = finding.get("severity", "unknown").lower()
-            st.markdown(
-                f"""
-            <div class="vuln-highlight">
-                <div class="vuln-title">
-                    <span class="vuln-severity {severity}">{severity.upper()}</span>
-                    <span>{finding.get("vuln_id", "N/A")}</span>
-                </div>
-                <div class="vuln-file">📁 {finding.get("file", "N/A")}</div>
-                <div style="color: #fca5a5; font-size: 0.85rem; margin-top: 8px;">
-                    ⏰ Detected: {finding.get("detected_at", "N/A")}
-                </div>
-            </div>
-            """,
-                unsafe_allow_html=True,
-            )
+            with st.container(border=True):
+                st.markdown(
+                    f"{severity_badge(severity)} `{finding.get('vuln_id', 'N/A')}`"
+                    f"　<small>{finding.get('file', 'N/A')}</small>",
+                    unsafe_allow_html=True,
+                )
+                st.caption(f"发现于 {format_time(finding.get('detected_at'))}")
     else:
-        st.info("No recent findings - all clear! ✨")
+        st.info("最近没有发现问题。")
 
     col1, col2 = st.columns(2)
     with col1:
-        st.markdown("#### 🎫 Recent Tickets")
+        st.markdown("#### 最近工单")
         if summary.recent_tickets:
             for ticket in summary.recent_tickets[:5]:
-                with st.expander(f"🎫 {ticket.get('ticket_key', 'N/A')}"):
+                with st.expander(f"{ticket.get('ticket_key', 'N/A')}"):
                     st.markdown(f"**Severity:** {ticket.get('severity', 'N/A')}")
                     st.markdown(f"**Created:** {ticket.get('created_at', 'N/A')}")
         else:
             st.info("No recent tickets")
 
     with col2:
-        st.markdown("#### ✅ Recent Fixes")
+        st.markdown("#### 最近修复")
         if summary.recent_fixes:
             for fix in summary.recent_fixes[:5]:
-                with st.expander(f"✅ Fix: {fix.get('finding_id', 'N/A')[:8]}"):
+                with st.expander(f"修复：{fix.get('finding_id', 'N/A')[:8]}"):
                     st.markdown(f"**PR:** {fix.get('pr_url', 'N/A')}")
                     st.markdown(f"**Completed:** {fix.get('completed_at', 'N/A')}")
         else:
@@ -729,15 +748,8 @@ def render_overview() -> None:
 
 def render_scans() -> None:
     """Render premium scans page."""
-    st.markdown(
-        """
-    <div class="dashboard-header">
-        <h1>🔍 Scan History</h1>
-        <p>Detailed view of all security scans and their results</p>
-    </div>
-    """,
-        unsafe_allow_html=True,
-    )
+    st.title("扫描记录")
+    st.caption("全部安全扫描及其结果。")
 
     metrics_store = get_metrics_store()
 
@@ -765,48 +777,16 @@ def render_scans() -> None:
     avg_duration = sum(s.duration_seconds or 0 for s in scans) / len(scans) if scans else 0
 
     with col1:
-        st.markdown(
-            f"""
-        <div class="metric-card">
-            <div class="metric-value">{total_scans}</div>
-            <div class="metric-label">Total Scans</div>
-        </div>
-        """,
-            unsafe_allow_html=True,
-        )
+        st.metric("扫描次数", total_scans, border=True)
     with col2:
-        st.markdown(
-            f"""
-        <div class="metric-card success">
-            <div class="metric-value">{successful_scans / total_scans * 100:.0f}%</div>
-            <div class="metric-label">Success Rate</div>
-        </div>
-        """,
-            unsafe_allow_html=True,
-        )
+        st.metric("成功率", f"{successful_scans / total_scans * 100:.0f}%", border=True)
     with col3:
-        st.markdown(
-            f"""
-        <div class="metric-card warning">
-            <div class="metric-value">{total_findings}</div>
-            <div class="metric-label">Total Findings</div>
-        </div>
-        """,
-            unsafe_allow_html=True,
-        )
+        st.metric("问题总数", total_findings, border=True)
     with col4:
-        st.markdown(
-            f"""
-        <div class="metric-card info">
-            <div class="metric-value">{avg_duration:.1f}s</div>
-            <div class="metric-label">Avg Duration</div>
-        </div>
-        """,
-            unsafe_allow_html=True,
-        )
+        st.metric("平均耗时", f"{avg_duration:.1f}s", border=True)
 
     st.markdown("---")
-    st.markdown("### 📋 Scan History")
+    st.markdown("### 扫描历史")
 
     scan_data = []
     for scan in scans:
@@ -819,23 +799,23 @@ def render_scans() -> None:
                 "Duration": f"{scan.duration_seconds:.1f}s" if scan.duration_seconds else "N/A",
                 "Files": scan.files_scanned,
                 "Findings": scan.findings_count,
-                "Status": "✅" if scan.success else "❌",
+                "Status": "是" if scan.success else "否",
             }
         )
 
     st.dataframe(scan_data, use_container_width=True)
 
-    st.markdown("### 📊 Severity Distribution")
+    st.markdown("### 严重度分布")
 
     severity_data = {
-        "Critical": sum(s.severity_distribution.critical for s in scans),
-        "High": sum(s.severity_distribution.high for s in scans),
-        "Medium": sum(s.severity_distribution.medium for s in scans),
-        "Low": sum(s.severity_distribution.low for s in scans),
-        "Info": sum(s.severity_distribution.info for s in scans),
+        "critical": sum(s.severity_distribution.critical for s in scans),
+        "high": sum(s.severity_distribution.high for s in scans),
+        "medium": sum(s.severity_distribution.medium for s in scans),
+        "low": sum(s.severity_distribution.low for s in scans),
+        "info": sum(s.severity_distribution.info for s in scans),
     }
 
-    st.bar_chart(severity_data)
+    bar_chart(severity_data, severity=True, height=190)
 
     st.markdown("#### Breakdown")
     total = sum(severity_data.values()) or 1
@@ -845,30 +825,23 @@ def render_scans() -> None:
 
 def render_findings() -> None:
     """Render premium findings page with highlighted vulnerabilities."""
-    st.markdown(
-        """
-    <div class="dashboard-header">
-        <h1>⚠️ Vulnerability Findings</h1>
-        <p>All detected vulnerabilities with detailed information</p>
-    </div>
-    """,
-        unsafe_allow_html=True,
-    )
+    st.title("漏洞发现")
+    st.caption("检测到的全部漏洞及其详情。")
 
     metrics_store = get_metrics_store()
 
     col1, col2, col3 = st.columns(3)
 
     with col1:
-        severity_filter = st.selectbox("Severity", ["All", "critical", "high", "medium", "low", "info"])
+        severity_filter = st.selectbox("严重度", ["全部", "critical", "high", "medium", "low", "info"])
 
     with col2:
-        suppressed_filter = st.selectbox("Suppression Status", ["All", "Active", "Suppressed"])
+        suppressed_filter = st.selectbox("抑制状态", ["全部", "Active", "Suppressed"])
 
     with col3:
-        limit = st.slider("Results Limit", 10, 200, 50)
+        limit = st.slider("结果上限", 10, 200, 50)
 
-    severity = None if severity_filter == "All" else severity_filter
+    severity = None if severity_filter == "全部" else severity_filter
     suppressed = None
     if suppressed_filter == "Active":
         suppressed = False
@@ -884,89 +857,41 @@ def render_findings() -> None:
     col1, col2, col3, col4 = st.columns(4)
 
     with col1:
-        st.markdown(
-            f"""
-        <div class="metric-card critical">
-            <div class="metric-value">{len(findings)}</div>
-            <div class="metric-label">Total Findings</div>
-        </div>
-        """,
-            unsafe_allow_html=True,
-        )
+        st.metric("问题总数", len(findings), border=True)
     with col2:
         ticketed = sum(1 for f in findings if f.ticket_key)
-        st.markdown(
-            f"""
-        <div class="metric-card info">
-            <div class="metric-value">{ticketed}</div>
-            <div class="metric-label">Ticketed ({ticketed / len(findings) * 100:.0f}%)</div>
-        </div>
-        """,
-            unsafe_allow_html=True,
-        )
+        st.metric("已建工单", ticketed, f"{ticketed / len(findings) * 100:.0f}% 覆盖", delta_color="off", border=True)
     with col3:
         fixed = sum(1 for f in findings if f.fix_completed_at)
-        st.markdown(
-            f"""
-        <div class="metric-card success">
-            <div class="metric-value">{fixed}</div>
-            <div class="metric-label">Fixed ({fixed / len(findings) * 100:.0f}%)</div>
-        </div>
-        """,
-            unsafe_allow_html=True,
-        )
+        st.metric("已修复", fixed, f"{fixed / len(findings) * 100:.0f}% 覆盖", delta_color="off", border=True)
     with col4:
         suppressed_count = sum(1 for f in findings if f.suppressed)
-        st.markdown(
-            f"""
-        <div class="metric-card warning">
-            <div class="metric-value">{suppressed_count}</div>
-            <div class="metric-label">Suppressed</div>
-        </div>
-        """,
-            unsafe_allow_html=True,
-        )
+        st.metric("已抑制", suppressed_count, border=True)
 
     st.markdown("---")
-    st.markdown("### 🔴 Vulnerability Matches")
-    st.caption("Vulnerabilities found in your repository are highlighted below")
+    st.markdown("### 命中的漏洞")
+    st.caption("仓库中检测到的漏洞。")
 
     for finding in findings[:20]:
-        severity_val = finding.severity.lower()
-        ticket_status = f"🎫 {finding.ticket_key}" if finding.ticket_key else "No ticket"
-        fix_status = "✅ Fixed" if finding.fix_completed_at else "⏳ Pending"
-        suppressed_note = '<div style="color: #fbbf24;">🚫 Suppressed</div>' if finding.suppressed else ""
-        st.markdown(
-            f"""
-        <div class="vuln-highlight">
-            <div style="display: flex; justify-content: space-between; align-items: flex-start;">
-                <div>
-                    <div class="vuln-title">
-                        <span class="vuln-severity {severity_val}">{finding.severity.upper()}</span>
-                        <span>{finding.vuln_id or "N/A"}</span>
-                    </div>
-                    <div class="vuln-file">📁 {finding.file_path}</div>
-                </div>
-                <div style="text-align: right; font-size: 0.85rem;">
-                    <div>{ticket_status}</div>
-                    <div>{fix_status}</div>
-                    {suppressed_note}
-                </div>
-            </div>
-            <div style="margin-top: 12px; padding-top: 12px; border-top: 1px solid rgba(255,255,255,0.2);
-                        display: flex; gap: 20px; font-size: 0.85rem;">
-                <span>🔍 Scanner: {finding.scanner}</span>
-                <span>📅 {finding.detected_at.strftime("%Y-%m-%d %H:%M")}</span>
-            </div>
-        </div>
-        """,
-            unsafe_allow_html=True,
-        )
+        with st.container(border=True):
+            cols = st.columns([3, 1])
+            with cols[0]:
+                st.markdown(
+                    f"{severity_badge(finding.severity)} `{finding.vuln_id or 'N/A'}`"
+                    f"　<small>{finding.file_path}</small>" + ("　:orange-badge[已抑制]" if finding.suppressed else ""),
+                    unsafe_allow_html=True,
+                )
+            with cols[1]:
+                st.caption(
+                    (f"[{finding.ticket_key}]({ticket_url(finding.ticket_key)})" if finding.ticket_key else "未建单")
+                    + "　·　"
+                    + ("已修复" if finding.fix_completed_at else "待处理")
+                )
 
     if len(findings) > 20:
         st.caption(f"Showing 20 of {len(findings)} findings. Use filters to narrow results.")
 
-    st.markdown("### 📋 Findings Table")
+    st.markdown("### 问题清单")
     finding_data = []
     for finding in findings:
         finding_data.append(
@@ -974,44 +899,37 @@ def render_findings() -> None:
                 "ID": finding.finding_id[:8],
                 "Vuln ID": finding.vuln_id or "N/A",
                 "Scanner": finding.scanner,
-                "Severity": finding.severity.upper(),
+                "严重度": finding.severity.upper(),
                 "File": finding.file_path,
                 "Detected": finding.detected_at.strftime("%Y-%m-%d"),
                 "Ticket": finding.ticket_key or "-",
-                "Fixed": "✅" if finding.fix_completed_at else "❌",
-                "Suppressed": "🚫" if finding.suppressed else "✅",
+                "Fixed": "是" if finding.fix_completed_at else "否",
+                "Suppressed": "已抑制" if finding.suppressed else "是",
             }
         )
 
     st.dataframe(finding_data, use_container_width=True)
 
-    st.markdown("### 📊 Findings by Scanner")
+    st.markdown("### 按扫描器分布")
     scanner_counts: dict[str, int] = {}
     for finding in findings:
         scanner_counts[finding.scanner] = scanner_counts.get(finding.scanner, 0) + 1
 
-    st.bar_chart(scanner_counts)
+    bar_chart(scanner_counts, height=160)
 
 
 def render_euvd() -> None:
     """Render EUVD synchronization page with auto-refresh."""
-    st.markdown(
-        """
-    <div class="dashboard-header">
-        <h1>🇪🇺 EU Vulnerability Database Sync</h1>
-        <p>Automatic synchronization with ENISA's EU VD every 4 hours</p>
-    </div>
-    """,
-        unsafe_allow_html=True,
-    )
+    st.title("EUVD 同步")
+    st.caption("Automatic synchronization with ENISA's EU VD every 4 hours")
 
     EUVDScheduler.init_auto_refresh()
 
     if EUVDScheduler.should_refresh() and not EUVDScheduler.get_state()["is_running"]:
-        with st.spinner("🔄 Auto-refreshing EUVD data..."):
+        with st.spinner("正在自动刷新 EUVD 数据…"):
             result = EUVDScheduler.trigger_refresh()
             if result["success"]:
-                st.toast(f"✅ Synced {result['synced']} vulnerabilities")
+                st.toast(f"已同步 {result['synced']} 条漏洞")
 
     state = EUVDScheduler.get_state()
     is_connected = state["last_status"] != "idle"
@@ -1022,7 +940,7 @@ def render_euvd() -> None:
         <div class="euvd-status">
             <div class="euvd-pulse"></div>
             <span style="font-size: 1.1rem; font-weight: 600; color: #1e3a5f;">
-                {"🟢" if is_connected else "⚪"} EUVD Connection: {state["last_status"].title()}
+                {"是" if is_connected else "否"} EUVD Connection: {state["last_status"].title()}
             </span>
         </div>
         <div style="color: #1e40af; margin-bottom: 12px;">
@@ -1031,7 +949,7 @@ def render_euvd() -> None:
             <strong>Total Syncs:</strong> {state["refresh_count"]}
         </div>
         <div class="countdown-timer">
-            ⏱️ Next sync in: {EUVDScheduler.get_countdown()}
+            下次同步：{EUVDScheduler.get_countdown()}
         </div>
     </div>
     """,
@@ -1040,35 +958,27 @@ def render_euvd() -> None:
 
     col1, col2 = st.columns([1, 2])
     with col1:
-        st.markdown(
-            f"""
-        <div class="metric-card info" style="height: 100%;">
-            <div class="metric-value">{state["vulnerabilities_synced"]}</div>
-            <div class="metric-label">Vulnerabilities Synced</div>
-        </div>
-        """,
-            unsafe_allow_html=True,
-        )
+        st.metric("已同步漏洞", state["vulnerabilities_synced"], border=True)
 
     with col2:
-        st.markdown("### ⚡ Manual Sync")
-        if st.button("🔄 Sync Now", type="primary"):
+        st.markdown("### 手动同步")
+        if st.button(":material/sync: 立即同步", type="primary"):
             with st.spinner("Syncing with EUVD..."):
                 result = EUVDScheduler.trigger_refresh()
             if result["success"]:
                 st.success(
                     f"""
-                    ✅ **Sync Completed Successfully**
+                    **同步完成**
                     - Vulnerabilities synced: {result["synced"]}
                     - New vulnerabilities: {result["new_vulnerabilities"]}
                     - Updated vulnerabilities: {result["updated_vulnerabilities"]}
                     """
                 )
             else:
-                st.error("❌ Sync failed. Please try again.")
+                st.error("同步失败，请重试。")
 
     st.markdown("---")
-    st.markdown("### 🔴 Today's Top 10 EUVD Vulnerabilities")
+    st.markdown("### 今日 EUVD 漏洞 Top 10")
 
     top10 = TOP_EUVD_SAMPLE
     crit_count = sum(1 for v in top10 if v["severity"] == "critical")
@@ -1109,7 +1019,7 @@ def render_euvd() -> None:
             exploited_badge = (
                 '<span style="background:#dc2626;color:#fff;padding:2px 8px;'
                 'border-radius:4px;font-size:0.7rem;font-weight:700;margin-left:8px;">'
-                "⚠️ ACTIVELY EXPLOITED</span>"
+                "ACTIVELY EXPLOITED</span>"
             )
 
         html = (
@@ -1124,14 +1034,14 @@ def render_euvd() -> None:
             f"CVSS {cvss}</span> {exploited_badge}"
             f"</div>"
             f'<div style="margin-top: 6px; font-weight: 600;">{vuln["title"]}</div>'
-            f'<div class="vuln-file">📦 {vuln["product"]} ({vuln["vendor"]}) · '
-            f"📅 {vuln['published']} · {vuln['cwe']}</div></div>"
+            f'<div class="vuln-file">{vuln["product"]} ({vuln["vendor"]}) · '
+            f"{vuln['published']} · {vuln['cwe']}</div></div>"
         )
         st.markdown(html, unsafe_allow_html=True)
 
     st.markdown("---")
-    st.markdown("### 📊 Sync History")
-    if st.checkbox("📋 View Sync Log", key="show_sync_log"):
+    st.markdown("### 同步历史")
+    if st.checkbox("查看同步日志", key="show_sync_log"):
         if state["last_refresh"]:
             st.markdown(f"Last sync: {state['last_refresh'].strftime('%Y-%m-%d %H:%M:%S')}")
         else:
@@ -1142,7 +1052,7 @@ def render_euvd() -> None:
             st.info("No sync history yet. Click 'Sync Now' to start.")
 
     st.markdown("---")
-    st.markdown("### ⚙️ Configuration")
+    st.markdown("### 配置")
     with st.expander("EUVD Settings"):
         st.markdown(
             """
@@ -1169,15 +1079,8 @@ def render_euvd() -> None:
 
 def render_roi() -> None:
     """Render premium ROI & Metrics page."""
-    st.markdown(
-        """
-    <div class="dashboard-header">
-        <h1>💰 ROI & Effectiveness Metrics</h1>
-        <p>Track return on investment and agent performance</p>
-    </div>
-    """,
-        unsafe_allow_html=True,
-    )
+    st.title("ROI 与指标")
+    st.caption("Track return on investment and agent performance")
 
     metrics_store = get_metrics_store()
 
@@ -1186,7 +1089,7 @@ def render_roi() -> None:
 
     agent_metrics = metrics_store.get_agent_metrics(start_date, end_date)
 
-    st.markdown("### 🧮 ROI Calculator")
+    st.markdown("### ROI 计算器")
     col1, col2, col3 = st.columns(3)
 
     with col1:
@@ -1224,54 +1127,21 @@ def render_roi() -> None:
     )
 
     st.markdown("---")
-    st.markdown("### 📈 ROI Results")
+    st.markdown("### ROI 结果")
 
     col1, col2, col3, col4 = st.columns(4)
 
     with col1:
-        st.markdown(
-            f"""
-        <div class="metric-card success">
-            <div class="metric-value">${roi.total_value_usd:,.0f}</div>
-            <div class="metric-label">Total Value</div>
-        </div>
-        """,
-            unsafe_allow_html=True,
-        )
+        st.metric("总价值", f"${roi.total_value_usd:,.0f}", border=True)
     with col2:
-        st.markdown(
-            f"""
-        <div class="metric-card warning">
-            <div class="metric-value">${roi.total_operational_cost:,.0f}</div>
-            <div class="metric-label">Total Cost</div>
-        </div>
-        """,
-            unsafe_allow_html=True,
-        )
+        st.metric("总成本", f"${roi.total_operational_cost:,.0f}", border=True)
     with col3:
-        roi_class = "success" if roi.roi_percentage > 100 else "critical"
-        st.markdown(
-            f"""
-        <div class="metric-card {roi_class}">
-            <div class="metric-value">{roi.roi_percentage:.0f}%</div>
-            <div class="metric-label">ROI</div>
-        </div>
-        """,
-            unsafe_allow_html=True,
-        )
+        st.metric("ROI", f"{roi.roi_percentage:.0f}%", border=True)
     with col4:
-        st.markdown(
-            f"""
-        <div class="metric-card info">
-            <div class="metric-value">{roi.total_time_saved_hours:.1f}h</div>
-            <div class="metric-label">Time Saved</div>
-        </div>
-        """,
-            unsafe_allow_html=True,
-        )
+        st.metric("节省工时", f"{roi.total_time_saved_hours:.1f}h", border=True)
 
     st.markdown("---")
-    st.markdown("### 🎯 Effectiveness Breakdown")
+    st.markdown("### 有效性分解")
 
     col1, col2, col3, col4 = st.columns(4)
     breakdown = [
@@ -1298,16 +1168,18 @@ def render_roi() -> None:
             )
 
     st.markdown("---")
-    st.markdown("### ⏱️ Time Savings")
+    st.markdown("### 节省工时")
 
-    time_data = {
-        "Manual Triage": roi.manual_triage_time_hours,
-        "Ticket Creation": roi.manual_ticket_creation_hours,
-        "Manual Fixes": roi.manual_fix_time_hours,
-    }
-    st.bar_chart(time_data)
+    bar_chart(
+        {
+            "人工评估": roi.manual_triage_time_hours,
+            "人工建单": roi.manual_ticket_creation_hours,
+            "人工修复": roi.manual_fix_time_hours,
+        },
+        height=170,
+    )
 
-    st.markdown("### 💵 Value Breakdown")
+    st.markdown("### 价值构成")
     st.markdown(
         f"""
     <div class="premium-card">
@@ -1322,7 +1194,7 @@ def render_roi() -> None:
     )
 
     st.markdown("---")
-    st.markdown("### 📊 ROI History")
+    st.markdown("### ROI 历史")
 
     roi_history = metrics_store.get_roi_history(limit=12)
 
@@ -1342,32 +1214,23 @@ def render_roi() -> None:
     else:
         st.info("No ROI history recorded yet.")
 
-    if st.button("💾 Save ROI Snapshot", type="primary"):
+    if st.button("保存 ROI 快照", type="primary"):
         metrics_store.record_roi_metrics(roi)
-        st.success("✅ ROI snapshot saved!")
+        st.success("ROI 快照已保存。")
         st.rerun()
 
 
 def render_github() -> None:
     """Render GitHub integration page."""
-    st.markdown(
-        """
-    <div class="dashboard-header">
-        <h1>🐙 GitHub Integration</h1>
-        <p>Manage repositories and trigger security scans</p>
-    </div>
-    """,
-        unsafe_allow_html=True,
-    )
+    st.title("GitHub 集成")
+    st.caption("Manage repositories and trigger security scans")
 
     from config.settings import get_settings
 
     settings = get_settings()
 
     if not settings.github_enabled:
-        st.warning(
-            "⚠️ GitHub is not configured. Please set GITHUB_APP_ID and GITHUB_PRIVATE_KEY_PATH in your .env file."
-        )
+        st.warning("GitHub App 未配置。请在 .env 里设置 GITHUB_APP_ID 与 GITHUB_PRIVATE_KEY_PATH。")
         st.markdown(
             """
         ### Setup Instructions
@@ -1385,14 +1248,14 @@ def render_github() -> None:
         )
         return
 
-    st.success("✅ GitHub is configured")
+    st.success("GitHub App 已配置。")
 
     import yaml
 
     repos_config_path = Path("./config/repos.yaml")
 
     if not repos_config_path.exists():
-        st.error(f"❌ Repos config not found at {repos_config_path}")
+        st.error(f"找不到仓库配置：{repos_config_path}")
         return
 
     with open(repos_config_path) as f:
@@ -1405,7 +1268,7 @@ def render_github() -> None:
         return
 
     st.markdown("---")
-    st.markdown("### 📁 Configured Repositories")
+    st.markdown("### 已配置的仓库")
 
     repos_dir = Path("./repos")
     cloned_repos = [d.name for d in repos_dir.iterdir() if d.is_dir()] if repos_dir.exists() else []
@@ -1420,7 +1283,7 @@ def render_github() -> None:
         repo_short_name = repo_name.split("/")[-1] if "/" in repo_name else repo_name
         is_cloned = repo_short_name in cloned_repos
 
-        with st.expander(f"{'🟢' if enabled else '🔴'} {repo_name} {'✅' if is_cloned else '⬇️'}"):
+        with st.expander(f"{repo_name}　{'已启用' if enabled else '已停用'}　{'已克隆' if is_cloned else '未克隆'}"):
             col1, col2 = st.columns([3, 1])
 
             with col1:
@@ -1432,7 +1295,7 @@ def render_github() -> None:
                 st.markdown(f"**Cloned Locally:** {'Yes' if is_cloned else 'No'}")
 
             with col2:
-                if st.button("🔍 Scan Now", key=f"scan_{i}"):
+                if st.button(":material/search: 立即扫描", key=f"scan_{i}"):
                     with st.spinner(f"Scanning {repo_name}..."):
                         import subprocess
 
@@ -1489,13 +1352,13 @@ print("Scan triggered successfully!")
                         result = subprocess.run(scan_cmd, capture_output=True, text=True)
 
                         if result.returncode == 0:
-                            st.success(f"✅ Scan triggered for {repo_name}")
+                            st.success(f"已触发 {repo_name} 的扫描。")
                             st.code(result.stdout)
                         else:
-                            st.error(f"❌ Scan failed: {result.stderr}")
+                            st.error(f"扫描失败：{result.stderr}")
 
                 if not is_cloned:
-                    if st.button("⬇️ Clone", key=f"clone_{i}"):
+                    if st.button(":material/download: 克隆", key=f"clone_{i}"):
                         with st.spinner(f"Cloning {repo_name}..."):
                             import subprocess
 
@@ -1508,23 +1371,23 @@ print("Scan triggered successfully!")
                             result = subprocess.run(clone_cmd, capture_output=True, text=True)
 
                             if result.returncode == 0:
-                                st.success(f"✅ Cloned {repo_name}")
+                                st.success(f"已克隆 {repo_name}")
                                 st.rerun()
                             else:
-                                st.error(f"❌ Clone failed: {result.stderr}")
+                                st.error(f"克隆失败：{result.stderr}")
 
     st.markdown("---")
-    st.markdown("### ⚡ Quick Actions")
+    st.markdown("### 快捷操作")
 
     col1, col2, col3 = st.columns(3)
 
     with col1:
-        if st.button("🔄 Refresh Repository List"):
+        if st.button(":material/refresh: 刷新仓库列表"):
             st.cache_resource.clear()
             st.rerun()
 
     with col2:
-        if st.button("📥 Clone All Repos"):
+        if st.button("克隆全部仓库"):
             with st.spinner("Cloning all repositories..."):
                 import subprocess
 
@@ -1543,11 +1406,11 @@ print("Scan triggered successfully!")
                         ]
                         subprocess.run(clone_cmd, capture_output=True)
 
-                st.success("✅ All repositories cloned!")
+                st.success("全部仓库已克隆。")
                 st.rerun()
 
     with col3:
-        if st.button("🔍 Scan All Repos", type="primary"):
+        if st.button(":material/search: 扫描全部仓库", type="primary"):
             with st.spinner("Scanning all repositories..."):
                 import subprocess
 
@@ -1558,10 +1421,10 @@ print("Scan triggered successfully!")
                         subprocess.Popen([sys.executable, "scripts/run_github_polling.py"])
                         break
 
-                st.success("✅ Scan triggered for all repositories!")
+                st.success("已触发全部仓库扫描。")
 
     st.markdown("---")
-    st.markdown("### 🔧 GitHub App Status")
+    st.markdown("### GitHub App 状态")
 
     col1, col2 = st.columns(2)
 
@@ -1571,22 +1434,15 @@ print("Scan triggered successfully!")
 
     with col2:
         st.markdown(f"**Private Key Path:** `{settings.github_private_key_path}`")
-        st.markdown(f"**Key Exists:** {'✅' if settings.github_private_key_path.exists() else '❌'}")
+        st.markdown(f"**密钥文件：**{'存在' if settings.github_private_key_path.exists() else '不存在'}")
 
 
 def render_settings() -> None:
     """Render premium settings page."""
-    st.markdown(
-        """
-    <div class="dashboard-header">
-        <h1>⚙️ Settings</h1>
-        <p>Configure your CRA-AGENT dashboard</p>
-    </div>
-    """,
-        unsafe_allow_html=True,
-    )
+    st.title("设置")
+    st.caption("Configure your CRA-AGENT dashboard")
 
-    st.markdown("### 📊 Database Information")
+    st.markdown("### 数据库信息")
 
     metrics_store = get_metrics_store()
 
@@ -1599,7 +1455,7 @@ def render_settings() -> None:
             <h4>Database Path</h4>
             <code>{metrics_store.db_path}</code>
             <p style="margin-top: 8px;">
-                Status: {"✅ Exists" if metrics_store.db_path.exists() else "❌ Not found"}
+                Status: {"存在" if metrics_store.db_path.exists() else "未找到"}
             </p>
         </div>
         """,
@@ -1621,7 +1477,7 @@ def render_settings() -> None:
         )
 
     st.markdown("---")
-    st.markdown("### 🔧 Configuration")
+    st.markdown("### 配置")
 
     st.markdown(
         """
@@ -1665,21 +1521,21 @@ def render_settings() -> None:
     )
 
     st.markdown("---")
-    st.markdown("### 🎛️ Actions")
+    st.markdown("### 操作")
 
     col1, col2, col3 = st.columns(3)
 
     with col1:
-        if st.button("🔄 Refresh Data"):
+        if st.button(":material/refresh: 刷新数据"):
             st.cache_resource.clear()
             st.rerun()
 
     with col2:
-        if st.button("📊 Generate Report"):
+        if st.button(":material/description: 生成报告"):
             st.info("Report generation coming soon...")
 
     with col3:
-        if st.button("🗑️ Clear Cache"):
+        if st.button(":material/delete: 清除缓存"):
             st.cache_resource.clear()
             st.success("Cache cleared!")
 
@@ -1690,23 +1546,23 @@ def main() -> None:
 
     page = render_sidebar()
 
-    if page == "🎛️ 控制台":
+    if page == "console":
         from src.dashboard.console import render_console
 
         render_console()
-    elif page == "📊 Overview":
+    elif page == "overview":
         render_overview()
-    elif page == "🔍 Scans":
+    elif page == "scans":
         render_scans()
-    elif page == "⚠️ Findings":
+    elif page == "findings":
         render_findings()
-    elif page == "🇪🇺 EUVD Sync":
+    elif page == "euvd":
         render_euvd()
-    elif page == "🐙 GitHub":
+    elif page == "github":
         render_github()
-    elif page == "💰 ROI & Metrics":
+    elif page == "roi":
         render_roi()
-    elif page == "⚙️ Settings":
+    elif page == "settings":
         render_settings()
 
 
