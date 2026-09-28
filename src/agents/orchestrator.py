@@ -112,6 +112,10 @@ class CRAOrchestrator:
         git_client: GitClient,
         suppression_store: SuppressionStore,
         metrics_store: MetricsStore | None = None,
+        jira_project_key: str = "CRA",
+        jira_issue_type: str = "Bug",
+        jira_labels: list[str] | None = None,
+        jira_component: str = "Security",
     ) -> None:
         """Initialize the orchestrator.
 
@@ -124,6 +128,12 @@ class CRAOrchestrator:
             metrics_store: Optional metrics store. When given, each run is
                 recorded so the dashboard can display it; without it the
                 dashboard has nothing to read.
+            jira_project_key: Jira project key to file tickets under. Must
+                exist on the configured Jira site.
+            jira_issue_type: Issue type for created tickets, e.g. "Bug".
+            jira_labels: Labels applied to created tickets.
+            jira_component: Component for created tickets. Jira rejects a
+                component the project does not define, so pass "" to omit it.
         """
         self.repo_path = repo_path
         self.llm_client = llm_client
@@ -138,7 +148,13 @@ class CRAOrchestrator:
             suppression_store=suppression_store,
         )
         self.triage_agent = TriageAgent(llm_client=llm_client)
-        self.jira_agent = JiraAgent(jira_client=jira_client)
+        self.jira_agent = JiraAgent(
+            jira_client=jira_client,
+            project_key=jira_project_key,
+            issue_type=jira_issue_type,
+            default_labels=jira_labels,
+            component=jira_component,
+        )
         self.fixer_agent = FixerAgent(
             repo_path=repo_path,
             llm_client=llm_client,

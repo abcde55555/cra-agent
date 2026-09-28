@@ -103,6 +103,10 @@ class CRAAgent:
             git_client=self.git_client,
             suppression_store=self.suppression_store,
             metrics_store=self.metrics_store,
+            jira_project_key=self.settings.jira_project_key,
+            jira_issue_type=self.settings.jira_issue_type,
+            jira_labels=self.settings.jira_label_list,
+            jira_component=self.settings.jira_component,
         )
 
         self._running = False
