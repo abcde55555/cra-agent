@@ -10,32 +10,15 @@ Provides methods for:
 from __future__ import annotations
 
 import base64
-import os
 import re
 from typing import Any
 
 import httpx
 
+from src.utils.http import proxy_from_environment
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
-
-
-def _proxy_from_environment() -> str | None:
-    """Resolve the proxy to use from the environment.
-
-    Reads the usual variables in order of specificity. Returned as a plain
-    string rather than left to httpx, whose own environment handling fails on
-    proxy values that other clients accept.
-
-    Returns:
-        Proxy URL, or None when no proxy is configured.
-    """
-    for name in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
-        value = os.environ.get(name)
-        if value:
-            return value
-    return None
 
 
 # =============================================================================
@@ -243,7 +226,7 @@ class JiraClient:
             # configurations that curl and other clients accept, and it
             # surfaces as a bare ConnectError('') that says nothing about the
             # cause. Passing the proxy we resolved makes the failure legible.
-            proxy = _proxy_from_environment()
+            proxy = proxy_from_environment()
             if proxy:
                 logger.info("Using proxy for Jira", proxy=proxy)
 

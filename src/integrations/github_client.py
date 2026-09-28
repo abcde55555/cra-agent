@@ -20,6 +20,7 @@ from typing import Any
 import httpx
 import jwt
 
+from src.utils.http import proxy_from_environment
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -96,7 +97,11 @@ class GitHubClient:
         # Generate new token
         jwt_token = self._generate_jwt()
 
-        async with httpx.AsyncClient() as client:
+        # Resolve the proxy explicitly: httpx's own environment handling fails
+        # on some proxy values, and the failure is a bare ConnectError('').
+        proxy = proxy_from_environment()
+
+        async with httpx.AsyncClient(proxy=proxy, trust_env=not proxy) as client:
             response = await client.post(
                 f"{self.api_url}/app/installations/{self.installation_id}/access_tokens",
                 headers={
@@ -119,6 +124,7 @@ class GitHubClient:
         """Get or create authenticated HTTP client."""
         if self._client is None:
             token = await self._get_installation_token()
+            proxy = proxy_from_environment()
             self._client = httpx.AsyncClient(
                 base_url=self.api_url,
                 headers={
@@ -127,6 +133,8 @@ class GitHubClient:
                     "X-GitHub-Api-Version": "2022-11-28",
                 },
                 timeout=30.0,
+                proxy=proxy,
+                trust_env=not proxy,
             )
         return self._client
 

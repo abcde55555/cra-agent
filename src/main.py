@@ -78,8 +78,21 @@ class CRAAgent:
             api_token=self.settings.jira_api_token,
         )
 
+        # Git client, authenticated with a GitHub App when one is configured so
+        # the fixer can push branches and open pull requests.
+        github_client = None
+        if self.settings.github_enabled:
+            github_client = GitHubClient(
+                app_id=self.settings.github_app_id,
+                private_key=self.settings.github_private_key,
+                installation_id=self.settings.github_installation_id,
+                api_url=self.settings.github_api_url,
+            )
+            logger.info("GitHub App configured: fixer can open pull requests")
+
         self.git_client = GitClient(
             repo_path=self.settings.git_repo_path,
+            github_client=github_client,
         )
 
         # Initialize git monitor

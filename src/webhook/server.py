@@ -436,7 +436,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             max_tokens=settings.llm_max_tokens,
             session_id=settings.llm_session_id,
         ),
-        git_client=GitClient(repo_path=settings.git_repo_path),
+        git_client=GitClient(repo_path=settings.git_repo_path, github_client=github_client),
         suppression_store=SuppressionStore(db_path=settings.suppression_db_path),
         github_client=github_client,
         webhook_secret=settings.jira_webhook_secret,
