@@ -167,9 +167,20 @@ class DependencyScanner(BaseScanner):
                 timeout=120,
             )
 
-            if result.returncode == 0 and result.stdout:
+            # pip-audit exits 1 when it finds vulnerabilities and 0 when the
+            # tree is clean, so a non-zero exit is the *success* path here —
+            # gate on the JSON payload instead. A genuine failure (e.g. an
+            # unresolvable requirements file) yields no JSON on stdout.
+            if result.stdout:
                 audit_data = json.loads(result.stdout)
                 findings = self._parse_pip_audit_output(audit_data, file_change)
+            elif result.returncode != 0:
+                logger.error(
+                    "pip-audit produced no output",
+                    file=file_change.file_path,
+                    returncode=result.returncode,
+                    stderr=(result.stderr or "")[-500:],
+                )
 
         except subprocess.TimeoutExpired:
             logger.error("pip-audit timeout", file=file_change.file_path)

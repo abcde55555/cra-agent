@@ -165,7 +165,24 @@ class SASTScanner(BaseScanner):
             # Parse output (semgrep returns non-zero if findings exist)
             if result.stdout:
                 semgrep_data = json.loads(result.stdout)
+
+                # semgrep still exits 0 when it cannot scan a path or a rule
+                # fails to parse, reporting the problem in "errors" alongside an
+                # empty "results" — surface it rather than look like a clean run.
+                for err in semgrep_data.get("errors") or []:
+                    logger.error(
+                        "semgrep reported an error",
+                        code=err.get("code"),
+                        message=str(err.get("message", ""))[:300],
+                    )
+
                 findings = self._parse_semgrep_output(semgrep_data, scannable_files)
+            elif result.returncode != 0:
+                logger.error(
+                    "semgrep produced no output",
+                    returncode=result.returncode,
+                    stderr=(result.stderr or "")[-500:],
+                )
 
         except subprocess.TimeoutExpired:
             logger.error("semgrep timeout", files=len(file_paths))

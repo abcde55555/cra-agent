@@ -7,13 +7,10 @@ the required abstract methods.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 from src.core.models import FileChange, Finding, Severity
 from src.utils.logger import get_logger
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 logger = get_logger(__name__)
 
@@ -34,7 +31,12 @@ class BaseScanner(ABC):
             repo_path: Path to the git repository.
             severity_threshold: Minimum severity to report.
         """
-        self.repo_path = repo_path
+        # Resolve to an absolute path. Scanners hand repo-relative paths to CLI
+        # tools while also running those tools with cwd=repo_path, so a relative
+        # repo_path gets applied twice ("target-repo/target-repo/...") and the
+        # tool then silently reports nothing. Absolute paths also keep the
+        # Path(...).relative_to(self.repo_path) calls on tool output working.
+        self.repo_path = Path(repo_path).resolve()
         self.severity_threshold = severity_threshold
 
     @abstractmethod

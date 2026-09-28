@@ -43,20 +43,20 @@ class CRAOrchestrator:
     [scan_commit] → Scanner Agent runs all scanners
       ↓
     [filter_suppressed] → Remove known/ignored findings
-      ↓
-    [should_triage?] → Check if there are findings to triage
-      ├─ No → END
-      └─ Yes ↓
+      ├─ no findings → END
+      └─ findings ↓
     [triage_findings] → Triage Agent classifies findings
       ↓
     [create_jira_tickets] → Jira Agent creates tickets
-      ↓
-    [should_fix?] → Check if any findings need auto-fix
-      ├─ No → END
-      └─ Yes ↓
+      ├─ nothing to auto-fix → END
+      └─ fixable ↓
     [auto_fix] → Fixer Agent generates fixes
       ↓
     END
+
+    Note: the branch conditions live inside the conditional edges on
+    ``filter_suppressed`` and ``create_jira_tickets`` — they are not
+    separate graph nodes.
     """
 
     def __init__(
@@ -118,9 +118,8 @@ class CRAOrchestrator:
         workflow.set_entry_point("scan_commit")
 
         workflow.add_edge("scan_commit", "filter_suppressed")
-        workflow.add_edge("filter_suppressed", "should_triage")
         workflow.add_conditional_edges(
-            "should_triage",
+            "filter_suppressed",
             self._should_triage_condition,
             {
                 "triage": "triage_findings",
@@ -129,9 +128,8 @@ class CRAOrchestrator:
         )
 
         workflow.add_edge("triage_findings", "create_jira_tickets")
-        workflow.add_edge("create_jira_tickets", "should_fix")
         workflow.add_conditional_edges(
-            "should_fix",
+            "create_jira_tickets",
             self._should_fix_condition,
             {
                 "fix": "auto_fix",

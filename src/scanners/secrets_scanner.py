@@ -159,6 +159,15 @@ class SecretsScanner(BaseScanner):
                     findings = self._parse_gitleaks_output(gitleaks_data, scannable_files)
                 except json.JSONDecodeError:
                     logger.warning("Failed to parse gitleaks JSON output")
+            elif result.returncode != 0:
+                # gitleaks exits non-zero with an empty stdout on a fatal error
+                # (unreadable source, bad flags) — log it instead of reporting
+                # a clean scan.
+                logger.error(
+                    "gitleaks produced no output",
+                    returncode=result.returncode,
+                    stderr=(result.stderr or "")[-500:],
+                )
 
         except subprocess.TimeoutExpired:
             logger.error("gitleaks timeout")
@@ -275,8 +284,13 @@ class SecretsScanner(BaseScanner):
         """
         desc_lower = description.lower()
 
-        # Critical: Private keys, AWS/GCP/Azure credentials
-        if any(kw in desc_lower for kw in ["private key", "aws", "gcp", "azure", "github token", "slack"]):
+        # Critical: Private keys, cloud/VCS provider credentials.
+        # Match on the vendor name, not an exact phrase: gitleaks words these as
+        # "GitHub Personal Access Token", "GitLab Personal Access Token", etc.,
+        # so a literal "github token" never matches and PATs would fall through
+        # to the "token" branch below as MEDIUM — under the default HIGH
+        # threshold, i.e. silently dropped.
+        if any(kw in desc_lower for kw in ["private key", "aws", "gcp", "azure", "github", "gitlab", "slack"]):
             return Severity.CRITICAL
 
         # High: API keys, passwords, database credentials
