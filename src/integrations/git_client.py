@@ -9,6 +9,8 @@ Provides high-level methods for:
 
 from __future__ import annotations
 
+import asyncio
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -17,7 +19,7 @@ from git import Repo
 from src.utils.logger import get_logger
 
 if TYPE_CHECKING:
-    pass
+    from src.integrations.github_client import GitHubClient
 
 logger = get_logger(__name__)
 
@@ -34,6 +36,7 @@ class GitClient:
         repo_path: Path,
         remote_name: str = "origin",
         default_branch: str = "main",
+        github_client: GitHubClient | None = None,
     ) -> None:
         """Initialize the git client.
 
@@ -41,10 +44,15 @@ class GitClient:
             repo_path: Path to the git repository.
             remote_name: Name of the remote.
             default_branch: Default branch name.
+            github_client: GitHub App client. When given, branches are pushed
+                with an installation token and pull requests are opened through
+                the API; without it, pushes use the credentials git already has
+                and a pull request can only be linked, not created.
         """
         self.repo_path = repo_path
         self.remote_name = remote_name
         self.default_branch = default_branch
+        self.github_client = github_client
         self._repo: Repo | None = None
 
         logger.info("Git client initialized", repo_path=str(repo_path))
@@ -149,25 +157,85 @@ class GitClient:
             logger.error("Failed to commit", error=str(e))
             raise
 
-    async def push(self, branch_name: str | None = None) -> bool:
+    def _remote_slug(self) -> tuple[str, str] | None:
+        """Derive the owner/repo pair from the remote URL.
+
+        Handles the https and ssh forms GitHub uses:
+            https://github.com/owner/repo.git
+            git@github.com:owner/repo.git
+
+        Returns:
+            (owner, repo), or None when the remote is missing or not GitHub.
+        """
+        try:
+            url = self.repo.remotes[self.remote_name].url
+        except (IndexError, AttributeError):
+            return None
+
+        match = re.search(r"github\.com[:/]+([^/]+)/([^/]+?)(?:\.git)?$", url)
+        if not match:
+            return None
+        return match.group(1), match.group(2)
+
+    async def push(self, branch_name: str | None = None, attempts: int = 3) -> bool:
         """Push branch to remote.
+
+        With a GitHub App client configured, the push is authenticated with a
+        short-lived installation token, so it does not depend on credentials
+        being stored in the working copy.
+
+        A push is retried on failure: TLS handshakes to GitHub fail
+        intermittently on some networks ("GnuTLS, handshake failed"), and a
+        push is safe to repeat — sending an already-sent ref is a no-op.
 
         Args:
             branch_name: Branch to push (default: current branch).
+            attempts: How many times to try before giving up.
 
         Returns:
             True if push succeeded.
         """
         branch = branch_name or self.repo.active_branch.name
 
-        try:
-            self.repo.git.push(self.remote_name, branch)
-            logger.info("Pushed branch", branch=branch)
-            return True
+        for attempt in range(1, attempts + 1):
+            try:
+                if self.github_client:
+                    slug = self._remote_slug()
+                    if not slug:
+                        logger.error(
+                            "Cannot push with an installation token: remote is not a GitHub repository",
+                            remote=self.remote_name,
+                        )
+                        return False
 
-        except Exception as e:
-            logger.error("Failed to push", branch=branch, error=str(e))
-            return False
+                    token = await self.github_client._get_installation_token()
+                    owner, repo = slug
+                    url = f"https://x-access-token:{token}@github.com/{owner}/{repo}.git"
+                    self.repo.git.push(url, f"{branch}:{branch}")
+                else:
+                    self.repo.git.push(self.remote_name, branch)
+
+                logger.info("Pushed branch", branch=branch, attempt=attempt)
+                return True
+
+            except Exception as e:
+                if attempt == attempts:
+                    logger.error(
+                        "Failed to push",
+                        branch=branch,
+                        attempts=attempts,
+                        error=str(e),
+                    )
+                    return False
+                logger.warning(
+                    "Push failed, retrying",
+                    branch=branch,
+                    attempt=attempt,
+                    error=str(e).splitlines()[-1] if str(e) else "",
+                )
+                await asyncio.sleep(2 * attempt)
+
+        return False
 
     async def create_pull_request(
         self,
@@ -176,9 +244,12 @@ class GitClient:
         body: str,
         base_branch: str | None = None,
     ) -> str:
-        """Create a pull request (placeholder implementation).
+        """Push a branch and open a pull request for it.
 
-        In production, this would integrate with GitHub/GitLab/Bitbucket APIs.
+        With a GitHub App client, the pull request is created through the API
+        and its URL returned. Without one the branch is still pushed, and the
+        URL returned is GitHub's "compare" link, which opens the pull request
+        form for a human — not a pull request that already exists.
 
         Args:
             branch_name: Source branch.
@@ -187,24 +258,46 @@ class GitClient:
             base_branch: Target branch (default: default_branch).
 
         Returns:
-            PR URL (placeholder).
+            Pull request URL, or "" when the branch could not be pushed.
         """
         base = base_branch or self.default_branch
 
-        # Push the branch first
-        await self.push(branch_name)
+        if not await self.push(branch_name):
+            logger.error("Not opening a pull request: the branch was not pushed", branch=branch_name)
+            return ""
 
-        # Placeholder: In production, call GitHub/GitLab API
-        pr_url = f"https://github.com/org/repo/pull/new?head={branch_name}&base={base}"
+        slug = self._remote_slug()
+        if not slug:
+            logger.warning(
+                "Cannot open a pull request: remote is not a GitHub repository",
+                remote=self.remote_name,
+            )
+            return ""
 
-        logger.info(
-            "Created pull request",
-            branch=branch_name,
-            base=base,
-            title=title,
+        owner, repo = slug
+
+        if self.github_client:
+            try:
+                pr = await self.github_client.create_pull_request(
+                    owner=owner,
+                    repo=repo,
+                    title=title,
+                    body=body,
+                    head=branch_name,
+                    base=base,
+                )
+                logger.info("Opened pull request", url=pr["html_url"], number=pr["number"])
+                return pr["html_url"]
+            except Exception as e:
+                logger.error("Failed to open pull request", branch=branch_name, error=str(e))
+                return ""
+
+        url = f"https://github.com/{owner}/{repo}/compare/{base}...{branch_name}?expand=1"
+        logger.warning(
+            "No GitHub App configured: returning a compare link instead of an opened pull request",
+            url=url,
         )
-
-        return pr_url
+        return url
 
     async def checkout(self, branch_name: str) -> bool:
         """Checkout a branch.
