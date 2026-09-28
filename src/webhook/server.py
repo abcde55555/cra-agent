@@ -14,13 +14,14 @@ import hmac
 from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 
 from src.utils.logger import get_logger
 from src.webhook.github_handler import GitHubWebhookHandler
 from src.webhook.handlers import JiraWebhookHandler
 
 if TYPE_CHECKING:
+    from config.settings import Settings
     from src.integrations.git_client import GitClient
     from src.integrations.github_client import GitHubClient
     from src.integrations.jira_client import JiraClient
@@ -80,6 +81,51 @@ def create_app(
             github_client=github_client,
             webhook_secret=github_webhook_secret,
             scan_callback=scan_callback,
+        )
+
+    # -------------------------------------------------------------------------
+    # Index
+    # -------------------------------------------------------------------------
+
+    @app.get("/", response_class=HTMLResponse)
+    async def index() -> str:
+        """Landing page listing the available endpoints.
+
+        Without this, opening the server in a browser returns 404 and looks
+        like the server failed to start, when it is running normally.
+        """
+        github_state = "enabled" if github_client else "not configured"
+        rows = "".join(
+            f'<tr><td><code>{method}</code></td><td><a href="{path}"><code>{path}</code></a></td><td>{desc}</td></tr>'
+            for method, path, desc in (
+                ("GET", "/health", "Liveness probe"),
+                ("GET", "/ready", "Readiness probe"),
+                ("GET", "/metrics", "Suppression statistics"),
+                ("POST", "/webhook/jira", "Jira issue and comment events"),
+                ("POST", "/webhook/github", f"GitHub push and PR events ({github_state})"),
+                ("POST", "/trigger/scan", "Request a scan"),
+                ("POST", "/trigger/suppress", "Add a suppression rule"),
+                ("GET", "/docs", "Interactive API documentation"),
+            )
+        )
+        return (
+            "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+            "<title>CRA-AGENT Webhook Server</title><style>"
+            "body{font-family:-apple-system,Segoe UI,sans-serif;max-width:720px;"
+            "margin:48px auto;padding:0 20px;color:#1f2937}"
+            "h1{font-size:1.4rem;margin-bottom:4px}"
+            "p.sub{color:#6b7280;margin-top:0}"
+            "table{border-collapse:collapse;width:100%;margin-top:20px}"
+            "th,td{text-align:left;padding:8px 12px;border-bottom:1px solid #e5e7eb}"
+            "th{font-size:.75rem;text-transform:uppercase;letter-spacing:.05em;color:#6b7280}"
+            "code{background:#f3f4f6;padding:1px 5px;border-radius:3px;font-size:.85em}"
+            "</style></head><body>"
+            "<h1>CRA-AGENT Webhook Server</h1>"
+            "<p class='sub'>The server is running. These endpoints accept machine "
+            "calls; only the GET routes render in a browser.</p>"
+            f"<table><thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr>"
+            f"</thead><tbody>{rows}</tbody></table>"
+            "</body></html>"
         )
 
     # -------------------------------------------------------------------------
@@ -336,3 +382,70 @@ async def _validate_signature(request: Request, signature: str, secret: str) -> 
         return False
 
     return True
+
+
+def build_app(settings: Settings | None = None) -> FastAPI:
+    """Build the webhook app from configuration.
+
+    `create_app` needs clients assembled from settings; this does that, so the
+    server can be started the way the documentation, run.sh and docker-compose
+    all describe:
+
+        uvicorn src.webhook.server:app --port 8080
+
+    Args:
+        settings: Settings to use. Loaded from the environment when omitted.
+
+    Returns:
+        Configured FastAPI application.
+    """
+    from config.settings import get_settings
+    from src.integrations.git_client import GitClient
+    from src.integrations.jira_client import JiraClient
+    from src.integrations.llm_client import LLMClient
+    from src.scanners.suppression_store import SuppressionStore
+
+    settings = settings or get_settings()
+
+    api_key = settings.openai_api_key if settings.llm_provider == "openai" else settings.anthropic_api_key
+
+    github_client = None
+    if settings.github_enabled:
+        from src.integrations.github_client import GitHubClient
+
+        github_client = GitHubClient(
+            app_id=settings.github_app_id,
+            private_key=settings.github_private_key,
+            installation_id=settings.github_installation_id,
+            api_url=settings.github_api_url,
+        )
+        logger.info("GitHub client enabled for webhook handling")
+
+    return create_app(
+        jira_client=JiraClient(
+            base_url=settings.jira_base_url,
+            email=settings.jira_email,
+            api_token=settings.jira_api_token,
+        ),
+        llm_client=LLMClient(
+            provider=settings.llm_provider,
+            model=settings.llm_model,
+            api_key=api_key,
+            base_url=settings.openai_base_url if settings.llm_provider == "openai" else None,
+            temperature=settings.llm_temperature,
+            max_tokens=settings.llm_max_tokens,
+            session_id=settings.llm_session_id,
+        ),
+        git_client=GitClient(repo_path=settings.git_repo_path),
+        suppression_store=SuppressionStore(db_path=settings.suppression_db_path),
+        github_client=github_client,
+        webhook_secret=settings.jira_webhook_secret,
+        github_webhook_secret=settings.github_webhook_secret,
+        verify_jira_signature=settings.jira_webhook_verify_signature,
+    )
+
+
+# Module-level application, so `uvicorn src.webhook.server:app` works as the
+# README, run.sh and docker-compose all document. Use build_app() to inject
+# different settings or clients.
+app = build_app()
