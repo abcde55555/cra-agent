@@ -303,13 +303,27 @@ class JiraWebhookHandler:
     async def _handle_fix(self, event: JiraWebhookEvent) -> dict[str, Any]:
         """Handle fix transition.
 
-        Triggers the fix workflow for the vulnerability.
+        KNOWN GAP — no automated fix path is wired for webhook-triggered fixes.
+        A complete implementation would: locate the original finding, run
+        ``FixerAgent`` on it, open a pull request, and write the PR link back to
+        the ticket. None of that exists here, so this handler only identifies
+        the vulnerability and records that the transition happened.
+
+        It deliberately posts no Jira comment. It used to comment "Fix workflow
+        initiated … A pull request will be created shortly", which was visible
+        to the customer and promised a pull request that nothing would ever
+        open. Until the pipeline above exists, any comment would be either
+        false or noise — FIX_TRANSITIONS includes everyday states like
+        "to do" / "in progress" / 待办 / 进行中, so it would also fire on
+        ordinary workflow edits.
 
         Args:
             event: Parsed webhook event.
 
         Returns:
-            Result dict.
+            Result dict. ``status`` is ``"not_implemented"`` rather than
+            ``"initiated"``, so callers are not told work has started when it
+            has not.
         """
         logger.info(
             "Processing fix transition",
@@ -325,24 +339,19 @@ class JiraWebhookHandler:
             if not vuln_id:
                 return {"action": "fix", "status": "failed", "reason": "no vuln_id"}
 
-            # Add comment acknowledging fix request
-            await self.jira_client.add_comment(
-                event.issue_key,
-                f"CRA-AGENT: Fix workflow initiated for {vuln_id}. A pull request will be created shortly.",
+            # No comment is written to the issue; see the docstring. The
+            # transition is recorded in the log only.
+            logger.warning(
+                "Fix transition acknowledged but no automated fix workflow exists",
+                vuln_id=vuln_id,
+                issue_key=event.issue_key,
+                transition=event.transition_name,
             )
-
-            # TODO: Trigger actual fix workflow
-            # This would involve:
-            # 1. Finding the original finding
-            # 2. Running FixerAgent
-            # 3. Creating PR
-            # 4. Updating Jira with PR link
-
-            logger.info("Fix workflow triggered", vuln_id=vuln_id, issue_key=event.issue_key)
 
             return {
                 "action": "fix",
-                "status": "initiated",
+                "status": "not_implemented",
+                "reason": "no automated fix workflow is wired for webhook-triggered fixes",
                 "vuln_id": vuln_id,
                 "issue_key": event.issue_key,
             }
@@ -356,11 +365,19 @@ class JiraWebhookHandler:
 
         Triggers a re-scan for the vulnerability.
 
+        Undoes what ``_handle_suppress`` did: removes this ticket's rule from
+        the suppression store and, when nothing else still suppresses the
+        vulnerability, clears the mark from the recorded findings. Missing that
+        second half left the findings marked suppressed — the rule was gone so a
+        scan reported the vulnerability again, while the dashboard still showed
+        it as suppressed and its suppressed count never dropped.
+
         Args:
             event: Parsed webhook event.
 
         Returns:
-            Result dict.
+            Result dict, including how many findings were un-marked and how many
+            suppression rules are still in force afterwards.
         """
         logger.info(
             "Processing rescan transition",
@@ -378,15 +395,55 @@ class JiraWebhookHandler:
                 if suppression.jira_issue_key == event.issue_key:
                     self.suppression_store.remove_suppression(suppression.id)
 
-            await self.jira_client.add_comment(
-                event.issue_key,
-                f"CRA-AGENT: Suppression removed for {vuln_id}. Vulnerability will be re-scanned on next commit.",
-            )
+            # Clear the mark from the findings already recorded — the mirror of
+            # the suppress_findings_by_vuln call in _handle_suppress. The
+            # suppression store is consulted when scanning, so removing the rule
+            # only changes future scans; without this the findings in the
+            # dashboard stayed marked suppressed and its count never fell.
+            #
+            # Only when no rule is left. One vulnerability can be suppressed by
+            # several tickets, and reopening one of them does not lift the
+            # suppression the others still ask for. Clearing unconditionally
+            # made the dashboard report "not suppressed" while scans went on
+            # suppressing it — the same asymmetry as the bug above, pointing the
+            # other way. The read is taken after the removals above so it sees
+            # what actually remains.
+            remaining = self.suppression_store.get_suppressions_for_vuln(vuln_id or "")
+
+            cleared = 0
+            if self.metrics_store is not None and not remaining:
+                cleared = self.metrics_store.unsuppress_findings_by_vuln(vuln_id or "")
+                logger.info("Cleared suppressed mark from recorded findings", vuln_id=vuln_id, findings=cleared)
+            elif remaining:
+                logger.info(
+                    "Suppression kept: other tickets still suppress this vulnerability",
+                    vuln_id=vuln_id,
+                    remaining=len(remaining),
+                )
+
+            # Say what actually happened. Claiming the suppression is gone and
+            # the vulnerability will be re-scanned would be false whenever
+            # another ticket still suppresses it — and this comment is visible
+            # in the customer's Jira.
+            if remaining:
+                comment = (
+                    f"CRA-AGENT: Suppression lifted for {event.issue_key} on {vuln_id}, but "
+                    f"{len(remaining)} other ticket(s) still suppress this vulnerability, so "
+                    f"scans will keep ignoring it."
+                )
+            else:
+                comment = (
+                    f"CRA-AGENT: Suppression removed for {vuln_id}. Vulnerability will be re-scanned on next commit."
+                )
+
+            await self.jira_client.add_comment(event.issue_key, comment)
 
             return {
                 "action": "rescan",
                 "status": "success",
                 "vuln_id": vuln_id,
+                "findings_cleared": cleared,
+                "suppressions_remaining": len(remaining),
             }
 
         except Exception as e:
