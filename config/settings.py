@@ -28,7 +28,6 @@ class Settings(BaseSettings):
     # -------------------------------------------------------------------------
     app_env: Literal["development", "staging", "production"] = "development"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
-    data_dir: Path = Path("./data")
 
     # -------------------------------------------------------------------------
     # Git Repository
@@ -114,8 +113,6 @@ class Settings(BaseSettings):
     # Fixer Agent
     # -------------------------------------------------------------------------
     fixer_branch_prefix: str = "cra-agent/fix-"
-    fixer_auto_merge: bool = False
-    fixer_max_files_changed: int = 5
 
     # -------------------------------------------------------------------------
     # CRA Compliance
