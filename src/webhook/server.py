@@ -173,7 +173,11 @@ def create_app(
             payload = await request.json()
             webhook_event = payload.get("webhookEvent", "")
 
-            logger.info("Received Jira webhook", event=webhook_event)
+            # Not `event=`: structlog's logging methods take their message as a
+            # parameter named `event`, so passing `event=` as a keyword
+            # collides with it and raises TypeError — which made this endpoint
+            # answer 500 to every webhook, Jira or GitHub.
+            logger.info("Received Jira webhook", webhook_event=webhook_event)
 
             # Route to appropriate handler
             result = await webhook_handler.handle_event(payload)
@@ -229,7 +233,7 @@ def create_app(
 
             logger.info(
                 "Received GitHub webhook",
-                event=event_type,
+                webhook_event=event_type,
                 delivery=delivery_id[:8] if delivery_id else "",
             )
 
