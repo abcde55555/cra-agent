@@ -11,11 +11,13 @@ GitHub with the credentials already in the environment.
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import streamlit as st
 
+from src.agents.scanner_agent import ScannerConfig
 from src.core.watchlist import MonitoredRepo, Watchlist
 from src.dashboard.filters import render_finding_filters
 from src.dashboard.filters import severity_badge as severity_text
@@ -155,6 +157,17 @@ def _github_session(work: Any) -> Any:
     return _session(_github_client(), work)
 
 
+def format_time(value: Any) -> str:
+    """Render a stored timestamp readably, or the raw value if unparseable."""
+    if not value:
+        return "未知"
+    text = str(value)
+    try:
+        return datetime.fromisoformat(text).strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return text[:16]
+
+
 def _ticket_url(key: str) -> str:
     """Build a Jira browse URL for an issue key."""
     from config.settings import get_settings
@@ -225,12 +238,12 @@ def _render_monitored_repos() -> None:
     if not repos:
         st.info("还没有配置任何监控仓库。用下面的表单添加第一个。")
     else:
-        header = st.columns([3, 1.2, 1.6, 1.6, 0.9, 0.9])
-        for col, label in zip(header, ("仓库", "状态", "Jira 项目", "分支", "启用", "操作"), strict=True):
+        header = st.columns([3, 1.2, 1.6, 2.2, 0.9, 0.9])
+        for col, label in zip(header, ("仓库", "状态", "Jira 项目", "扫描器", "启用", "操作"), strict=True):
             col.markdown(f"**{label}**")
 
         for repo in repos:
-            cols = st.columns([3, 1.2, 1.6, 1.6, 0.9, 0.9])
+            cols = st.columns([3, 1.2, 1.6, 2.2, 0.9, 0.9])
             cols[0].markdown(f"`{repo.name}`  \n<small>{repo.description or '—'}</small>", unsafe_allow_html=True)
             cols[1].markdown("启用" if repo.enabled else "停用")
 
@@ -251,7 +264,21 @@ def _render_monitored_repos() -> None:
             else:
                 cols[2].markdown(f"`{current}`" if current else "<small>未指定</small>", unsafe_allow_html=True)
 
-            cols[3].markdown(", ".join(repo.branches))
+            # Multi-select rather than a separate form: which scanners a
+            # repository needs is a per-repository decision, and it is already
+            # stored in repos.yaml — it just had no effect until now.
+            configured = repo.scanners or list(SCANNER_CHOICES)
+            chosen = cols[3].multiselect(
+                "扫描器",
+                SCANNER_CHOICES,
+                default=[s for s in configured if s in SCANNER_CHOICES],
+                key=f"scan_{repo.name}",
+                label_visibility="collapsed",
+                placeholder="选择扫描器",
+            )
+            if sorted(chosen) != sorted(configured):
+                watchlist.update(repo.name, scanners=list(chosen))
+                st.rerun()
 
             if cols[4].button("停用" if repo.enabled else "启用", key=f"tog_{repo.name}"):
                 watchlist.update(repo.name, enabled=not repo.enabled)
@@ -451,45 +478,137 @@ def _render_results() -> None:
     rows = filters.apply(findings)[:200]
 
     st.markdown("#### 问题清单")
+    st.caption("展开任意一条可以单独处理它：建工单、抑制、或从抑制中恢复。")
 
     if not rows:
         st.info("当前筛选条件下没有结果。")
         return
 
-    header = st.columns([1.1, 2.6, 1.8, 1.2, 1.2])
-    for col, label in zip(header, ("严重度", "问题", "位置", "工单", "修复 / PR"), strict=True):
-        col.markdown(f"**{label}**")
-
     for row in rows:
-        cols = st.columns([1.1, 2.6, 1.8, 1.2, 1.2])
-        cols[0].markdown(severity_text(row.severity))
-        cols[1].markdown(
-            f"`{row.vuln_id or row.finding_id[:8]}`  \n"
-            f"<small>{row.scanner} · {row.detected_at.strftime('%Y-%m-%d %H:%M')}</small>",
-            unsafe_allow_html=True,
-        )
-        cols[2].markdown(f"<small>{row.file_path or '—'}</small>", unsafe_allow_html=True)
-
-        url = _ticket_url(row.ticket_key or "")
-        if url:
-            cols[3].markdown(f"[{row.ticket_key}]({url})")
-        elif row.suppressed:
-            cols[3].markdown("<small>已抑制</small>", unsafe_allow_html=True)
-        else:
-            cols[3].markdown("<small>未建单</small>", unsafe_allow_html=True)
-
-        if row.pr_url:
-            cols[4].markdown(f"[PR]({row.pr_url})")
-        elif row.fix_completed_at:
-            cols[4].markdown("<small>已修复</small>", unsafe_allow_html=True)
-        else:
-            cols[4].markdown("<small>—</small>", unsafe_allow_html=True)
+        _render_finding_row(row)
 
     if open_prs:
         st.markdown("---")
         st.markdown("#### 进行中的 Pull Request")
         for pr in open_prs:
             st.markdown(f"- [`{pr['repo']}` #{pr['number']}]({pr['url']}) — {pr['title']}")
+
+
+def _render_finding_row(row: Any) -> None:
+    """Render one finding with the actions that apply to it.
+
+    Actions live per row rather than as a bulk operation: the reasons to act
+    are specific to a finding — this one is a false positive, that one deserves
+    a ticket even though the run did not file one — and a bulk control would
+    make it easy to apply the wrong one to everything.
+
+    Args:
+        row: A FindingMetrics.
+    """
+    ticket_url = _ticket_url(row.ticket_key or "")
+    status_bits = []
+    if row.ticket_key:
+        status_bits.append(f"[{row.ticket_key}]({ticket_url})" if ticket_url else row.ticket_key)
+    elif row.suppressed:
+        status_bits.append("已抑制")
+    else:
+        status_bits.append("未建单")
+    if row.pr_url:
+        status_bits.append(f"[PR]({row.pr_url})")
+    elif row.fix_completed_at:
+        status_bits.append("已修复")
+
+    label = (
+        f"{row.severity.upper()} · {row.vuln_id or row.finding_id[:8]} · "
+        f"{row.file_path or '—'} · {' · '.join(status_bits)}"
+    )
+
+    with st.expander(label, expanded=False):
+        cols = st.columns([2, 1])
+        with cols[0]:
+            st.markdown(f"**扫描器**　{row.scanner}")
+            st.markdown(f"**发现时间**　{format_time(row.detected_at)}")
+            if row.suppression_reason:
+                st.markdown(f"**抑制原因**　{row.suppression_reason}")
+            if row.fix_started_at:
+                st.markdown(f"**修复开始**　{format_time(row.fix_started_at)}")
+
+        with cols[1]:
+            _render_finding_actions(row)
+
+
+def _render_finding_actions(row: Any) -> None:
+    """Render the buttons that act on one finding.
+
+    Args:
+        row: A FindingMetrics.
+    """
+    # Ticketing needs the original triaged finding, which the metrics store does
+    # not keep — it records the outcome, not the assessment. Re-running the
+    # pipeline is what produces a ticket for a finding, so point at that rather
+    # than offering a button that could not work offline.
+    if not row.ticket_key and not row.suppressed:
+        st.caption("没有工单。到「操作」页用「补建工单」重跑该提交即可。")
+
+    if row.suppressed:
+        if st.button("取消抑制", key=f"unsup_{row.finding_id}", width="stretch"):
+            _unsuppress_finding(row)
+    else:
+        if st.button("标记为抑制", key=f"sup_{row.finding_id}", width="stretch"):
+            _suppress_finding(row)
+
+
+def _suppress_finding(row: Any) -> None:
+    """Add a suppression rule for a finding and mark it suppressed."""
+    store = _metrics_store()
+    reason = f"Suppressed from the dashboard by {row.vuln_id or row.finding_id[:8]}"
+
+    if row.vuln_id:
+        # The rule is keyed by vulnerability, so it also covers future scans.
+        _watch_suppression_store().add_suppression(
+            vuln_id=row.vuln_id,
+            reason=reason,
+            created_by="dashboard",
+        )
+
+    marked = store.suppress_findings_by_vuln(row.vuln_id, reason) if row.vuln_id else 0
+    if not marked:
+        # A finding with no vulnerability ID cannot be covered by a rule; mark
+        # just this record so the panel reflects the decision.
+        store.suppress_finding(row.finding_id, reason)
+        marked = 1
+
+    st.toast(f"已抑制（影响 {marked} 条记录）")
+    st.rerun()
+
+
+def _unsuppress_finding(row: Any) -> None:
+    """Remove the suppression covering a finding."""
+    store = _metrics_store()
+    rules = _watch_suppression_store()
+
+    if row.vuln_id:
+        for existing in rules.get_suppressions_for_vuln(row.vuln_id):
+            rules.remove_suppression(existing.id)
+        store.unsuppress_findings_by_vuln(row.vuln_id)
+    else:
+        store.unsuppress_finding(row.finding_id)
+
+    st.toast("已取消抑制")
+    st.rerun()
+
+
+@st.cache_resource(show_spinner=False)
+def _watch_suppression_store() -> Any:
+    """Return the suppression rules store.
+
+    Separate from the metrics store: rules are consulted when scanning, while
+    the metrics database records what happened.
+    """
+    from config.settings import get_settings
+    from src.scanners.suppression_store import SuppressionStore
+
+    return SuppressionStore(db_path=Path(get_settings().suppression_db_path))
 
 
 # =============================================================================
@@ -522,12 +641,17 @@ def _render_actions() -> None:
         from src.services.repo_scanner import RepoScanner
 
         settings = get_settings()
+        # The repository's own scanner list wins over the global one, so what
+        # the 监控目标 table shows is what actually runs.
+        scanner_config = ScannerConfig.from_settings(settings).with_repository(target.scanners if target else None)
         scanner = RepoScanner(
             workspace=Path("./repos"),
             suppression_db=Path(settings.suppression_db_path),
             github_client=_github_client(),
+            scanner_config=scanner_config,
         )
 
+        st.caption(f"将使用扫描器：{'、'.join(scanner_config.enabled)}")
         with st.spinner(f"正在克隆并扫描 {picked}…"):
             outcome = scanner.scan(picked, branch)
 
