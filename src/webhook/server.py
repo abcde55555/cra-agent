@@ -22,6 +22,7 @@ from src.webhook.handlers import JiraWebhookHandler
 
 if TYPE_CHECKING:
     from config.settings import Settings
+    from src.analytics.metrics_store import MetricsStore
     from src.integrations.git_client import GitClient
     from src.integrations.github_client import GitHubClient
     from src.integrations.jira_client import JiraClient
@@ -36,6 +37,7 @@ def create_app(
     llm_client: LLMClient,
     git_client: GitClient,
     suppression_store: SuppressionStore,
+    metrics_store: MetricsStore | None = None,
     github_client: GitHubClient | None = None,
     webhook_secret: str = "",
     github_webhook_secret: str = "",
@@ -49,6 +51,8 @@ def create_app(
         llm_client: LLM client.
         git_client: Git operations client.
         suppression_store: Suppression rules store.
+        metrics_store: Optional finding records, so a Jira suppression is also
+            reflected on the findings already recorded.
         github_client: GitHub API client (optional).
         webhook_secret: Secret for Jira webhook signature validation.
         github_webhook_secret: Secret for GitHub webhook signature validation.
@@ -72,6 +76,7 @@ def create_app(
         llm_client=llm_client,
         git_client=git_client,
         suppression_store=suppression_store,
+        metrics_store=metrics_store,
     )
 
     # Initialize GitHub webhook handler if client provided
@@ -400,6 +405,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         Configured FastAPI application.
     """
     from config.settings import get_settings
+    from src.analytics.metrics_store import MetricsStore
     from src.integrations.git_client import GitClient
     from src.integrations.jira_client import JiraClient
     from src.integrations.llm_client import LLMClient
@@ -437,6 +443,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             session_id=settings.llm_session_id,
         ),
         git_client=GitClient(repo_path=settings.git_repo_path, github_client=github_client),
+        metrics_store=MetricsStore(db_path=settings.metrics_db_path),
         suppression_store=SuppressionStore(db_path=settings.suppression_db_path),
         github_client=github_client,
         webhook_secret=settings.jira_webhook_secret,

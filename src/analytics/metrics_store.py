@@ -363,6 +363,84 @@ class MetricsStore:
             )
             conn.commit()
 
+    def suppress_findings_by_vuln(self, vuln_id: str, reason: str) -> int:
+        """Mark every finding with a given vulnerability ID as suppressed.
+
+        Suppression rules are stored per vulnerability, in a separate database
+        the scanners consult; this database tracks each finding's state for the
+        dashboard. Without this, a rule took effect on future scans while the
+        findings already recorded stayed "unsuppressed" — the dashboard's
+        suppressed count was permanently zero however many rules existed.
+
+        Args:
+            vuln_id: Vulnerability identifier, e.g. CVE-2024-1234.
+            reason: Suppression reason.
+
+        Returns:
+            How many findings were marked.
+        """
+        if not vuln_id:
+            return 0
+
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.execute(
+                "UPDATE findings SET suppressed = 1, suppression_reason = ? WHERE vuln_id = ?",
+                (reason, vuln_id),
+            )
+            conn.commit()
+            return cursor.rowcount or 0
+
+    def unsuppress_finding(self, finding_id: str) -> None:
+        """Clear the suppressed mark from one finding.
+
+        Args:
+            finding_id: Finding ID.
+        """
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "UPDATE findings SET suppressed = 0, suppression_reason = NULL WHERE finding_id = ?",
+                (finding_id,),
+            )
+            conn.commit()
+
+    def unsuppress_findings_by_vuln(self, vuln_id: str) -> int:
+        """Clear the suppressed mark from every finding with a vulnerability ID.
+
+        The counterpart to suppress_findings_by_vuln, for when a Jira ticket is
+        reopened.
+
+        Args:
+            vuln_id: Vulnerability identifier.
+
+        Returns:
+            How many findings were cleared.
+        """
+        if not vuln_id:
+            return 0
+
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.execute(
+                "UPDATE findings SET suppressed = 0, suppression_reason = NULL WHERE vuln_id = ?",
+                (vuln_id,),
+            )
+            conn.commit()
+            return cursor.rowcount or 0
+
+    def get_finding(self, finding_id: str) -> FindingMetrics | None:
+        """Read one finding by ID.
+
+        Args:
+            finding_id: Finding ID.
+
+        Returns:
+            The finding, or None when it is not recorded.
+        """
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute("SELECT * FROM findings WHERE finding_id = ?", (finding_id,)).fetchone()
+
+        return self._row_to_finding(row) if row else None
+
     def get_findings(
         self,
         start_date: datetime | None = None,
@@ -403,34 +481,48 @@ class MetricsStore:
         params.append(limit)
 
         with sqlite3.connect(self.db_path) as conn:
-            cursor = conn.execute(query, params)
-            rows = cursor.fetchall()
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(query, params).fetchall()
 
-        findings = []
-        for row in rows:
-            findings.append(
-                FindingMetrics(
-                    finding_id=row[0],
-                    vuln_id=row[2],
-                    scanner=row[3],
-                    severity=row[4],
-                    file_path=row[5],
-                    detected_at=datetime.fromisoformat(row[6]),
-                    triaged_at=datetime.fromisoformat(row[7]) if row[7] else None,
-                    ticket_created_at=datetime.fromisoformat(row[8]) if row[8] else None,
-                    ticket_key=row[9],
-                    fix_started_at=datetime.fromisoformat(row[10]) if row[10] else None,
-                    fix_completed_at=datetime.fromisoformat(row[11]) if row[11] else None,
-                    pr_url=row[12],
-                    suppressed=bool(row[13]),
-                    suppression_reason=row[14],
-                    time_to_triage_seconds=row[15],
-                    time_to_ticket_seconds=row[16],
-                    time_to_fix_seconds=row[17],
-                )
-            )
+        return [self._row_to_finding(row) for row in rows]
 
-        return findings
+    @staticmethod
+    def _row_to_finding(row: sqlite3.Row) -> FindingMetrics:
+        """Build a FindingMetrics from a database row.
+
+        Reads by column name rather than position, so adding a column to the
+        table cannot silently shift every field.
+
+        Args:
+            row: A row from the findings table.
+
+        Returns:
+            The finding.
+        """
+
+        def timestamp(name: str) -> datetime | None:
+            value = row[name]
+            return datetime.fromisoformat(value) if value else None
+
+        return FindingMetrics(
+            finding_id=row["finding_id"],
+            vuln_id=row["vuln_id"],
+            scanner=row["scanner"],
+            severity=row["severity"],
+            file_path=row["file_path"],
+            detected_at=datetime.fromisoformat(row["detected_at"]),
+            triaged_at=timestamp("triaged_at"),
+            ticket_created_at=timestamp("ticket_created_at"),
+            ticket_key=row["ticket_key"],
+            fix_started_at=timestamp("fix_started_at"),
+            fix_completed_at=timestamp("fix_completed_at"),
+            pr_url=row["pr_url"],
+            suppressed=bool(row["suppressed"]),
+            suppression_reason=row["suppression_reason"],
+            time_to_triage_seconds=row["time_to_triage_seconds"],
+            time_to_ticket_seconds=row["time_to_ticket_seconds"],
+            time_to_fix_seconds=row["time_to_fix_seconds"],
+        )
 
     # -------------------------------------------------------------------------
     # Aggregate Metrics

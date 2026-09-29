@@ -14,6 +14,7 @@ from src.core.models import JiraWebhookEvent
 from src.utils.logger import get_logger
 
 if TYPE_CHECKING:
+    from src.analytics.metrics_store import MetricsStore
     from src.integrations.git_client import GitClient
     from src.integrations.jira_client import JiraClient
     from src.integrations.llm_client import LLMClient
@@ -97,6 +98,7 @@ class JiraWebhookHandler:
         llm_client: LLMClient,
         git_client: GitClient,
         suppression_store: SuppressionStore,
+        metrics_store: MetricsStore | None = None,
     ) -> None:
         """Initialize the webhook handler.
 
@@ -105,11 +107,15 @@ class JiraWebhookHandler:
             llm_client: LLM client.
             git_client: Git operations client.
             suppression_store: Suppression rules store.
+            metrics_store: Optional finding records. Given one, a suppression is
+                also reflected on the findings already recorded, so the
+                dashboard's suppressed count matches the rules that exist.
         """
         self.jira_client = jira_client
         self.llm_client = llm_client
         self.git_client = git_client
         self.suppression_store = suppression_store
+        self.metrics_store = metrics_store
 
         logger.info("Jira webhook handler initialized")
 
@@ -256,6 +262,19 @@ class JiraWebhookHandler:
                 created_by=event.user_name or "jira-webhook",
             )
 
+            # Reflect it on the findings already recorded. The suppression store
+            # is consulted when scanning, so a rule only affects future scans;
+            # without this the findings in the dashboard kept reporting as
+            # unsuppressed and its count stayed at zero however many rules
+            # existed.
+            marked = 0
+            if self.metrics_store is not None:
+                marked = self.metrics_store.suppress_findings_by_vuln(
+                    vuln_id,
+                    f"Suppressed via Jira {event.issue_key}",
+                )
+                logger.info("Marked recorded findings as suppressed", vuln_id=vuln_id, findings=marked)
+
             # Add comment to Jira confirming suppression
             await self.jira_client.add_comment(
                 event.issue_key,
@@ -273,6 +292,7 @@ class JiraWebhookHandler:
                 "status": "success",
                 "vuln_id": vuln_id,
                 "suppression_id": suppression.id,
+                "findings_marked": marked,
             }
 
         except Exception as e:
