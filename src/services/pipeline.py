@@ -60,8 +60,14 @@ class PipelineRunner:
         """
         self.settings = settings
 
-    def _build(self, repo_path: Path) -> CRAOrchestrator:
-        """Assemble the orchestrator for a repository."""
+    def _build(self, repo_path: Path, scanner_config: ScannerConfig | None = None) -> CRAOrchestrator:
+        """Assemble the orchestrator for a repository.
+
+        Args:
+            repo_path: Path to the local clone.
+            scanner_config: Scanner configuration for this repository. Falls
+                back to the global settings.
+        """
         s = self.settings
 
         api_key = s.openai_api_key if s.llm_provider == "openai" else s.anthropic_api_key
@@ -101,16 +107,23 @@ class PipelineRunner:
             jira_issue_type=s.jira_issue_type,
             jira_labels=s.jira_label_list,
             jira_component=s.jira_component,
-            scanner_config=ScannerConfig.from_settings(s),
+            scanner_config=scanner_config or ScannerConfig.from_settings(s),
         )
 
-    def run_commit(self, repo_path: Path, commit_hash: str, branch: str = "") -> PipelineOutcome:
+    def run_commit(
+        self,
+        repo_path: Path,
+        commit_hash: str,
+        branch: str = "",
+        scanner_config: ScannerConfig | None = None,
+    ) -> PipelineOutcome:
         """Run the workflow against one commit of a local repository.
 
         Args:
             repo_path: Path to the local clone.
             commit_hash: Commit to process.
             branch: Branch name to record; detected when empty.
+            scanner_config: Scanner configuration for this repository.
 
         Returns:
             The run's outcome, with errors set when it could not complete.
@@ -154,7 +167,7 @@ class PipelineRunner:
         }
 
         try:
-            orchestrator = self._build(repo_path)
+            orchestrator = self._build(repo_path, scanner_config)
             import asyncio
 
             state = asyncio.run(
