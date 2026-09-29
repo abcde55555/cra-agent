@@ -121,17 +121,37 @@ def _session(client: Any, work: Any) -> Any:
                 logger.debug("Closing client failed", error=str(e))
 
 
+def _jira_configured() -> bool:
+    """Whether Jira credentials are present, without building a client.
+
+    Constructing a client to answer this would fetch nothing useful and, since
+    clients are short-lived here, cost an extra construction on every render.
+    """
+    from config.settings import get_settings
+
+    settings = get_settings()
+    return bool(settings.jira_api_token) and "your-org" not in settings.jira_base_url
+
+
+def _github_configured() -> bool:
+    """Whether a GitHub App is configured, without building a client."""
+    from config.settings import get_settings
+
+    return get_settings().github_enabled
+
+
 def _jira_session(work: Any) -> Any:
     """Run `work` against a Jira client, or report that Jira is unconfigured."""
-    client = _jira_client()
-    if client is None:
+    if not _jira_configured():
         st.warning("Jira 未配置：请在 `.env` 中填好 `JIRA_BASE_URL`、`JIRA_EMAIL`、`JIRA_API_TOKEN`。")
         return None
-    return _session(client, work)
+    return _session(_jira_client(), work)
 
 
 def _github_session(work: Any) -> Any:
     """Run `work` against a GitHub App client, or None when unconfigured."""
+    if not _github_configured():
+        return None
     return _session(_github_client(), work)
 
 
@@ -193,10 +213,8 @@ def _render_monitored_repos() -> None:
     """List monitored repositories and let them be changed."""
     watchlist = _watchlist()
     repos = watchlist.load()
-    jira = _jira_client()
-
     projects: list[dict[str, Any]] = []
-    if jira is not None:
+    if _jira_configured():
         with st.spinner("读取 Jira 项目列表…"):
             projects = _jira_session(lambda c: c.list_projects()) or []
     project_keys = [p["key"] for p in projects]
@@ -247,8 +265,7 @@ def _render_monitored_repos() -> None:
     st.markdown("#### 添加监控仓库")
 
     available: list[dict[str, Any]] = []
-    github = _github_client()
-    if github is not None:
+    if _github_configured():
         with st.spinner("读取 GitHub App 可访问的仓库…"):
             available = _github_session(lambda c: c.list_installation_repositories()) or []
 
@@ -265,7 +282,7 @@ def _render_monitored_repos() -> None:
             )
         else:
             chosen = "（手动输入）"
-            if github is None:
+            if not _github_configured():
                 st.caption("GitHub App 未配置，只能手动输入仓库名。")
             elif available:
                 st.caption("GitHub App 可访问的仓库都已在监控列表中。")
@@ -306,8 +323,7 @@ def _render_monitored_repos() -> None:
 
 def _render_jira_projects() -> None:
     """List and create Jira projects, and show what files where."""
-    jira = _jira_client()
-    if jira is None:
+    if not _jira_configured():
         st.warning("Jira 未配置：请在 `.env` 中填好 `JIRA_BASE_URL`、`JIRA_EMAIL`、`JIRA_API_TOKEN`。")
         return
 
@@ -394,8 +410,7 @@ def _render_results() -> None:
         return
 
     open_prs: list[dict[str, Any]] = []
-    github = _github_client()
-    if github is not None:
+    if _github_configured():
         for repo in _watchlist().load():
             if not repo.enabled:
                 continue
@@ -655,24 +670,45 @@ def _render_backfill() -> None:
 
 
 def render_console() -> None:
-    """Render the control panel page."""
+    """Render the control panel page.
+
+    The sections are chosen with a segmented control rather than st.tabs, and
+    only the chosen one is rendered. st.tabs runs the body of *every* tab on
+    each rerun, so selecting one ran all four — and each of these reaches into
+    Jira, GitHub or the database. That work showed up as the previous section
+    lingering, greyed, for several seconds before being replaced.
+
+    The entries carry a key, and dispatch is by key rather than by the rendered
+    label, so renaming a label cannot silently break routing.
+    """
     st.markdown("## 控制台")
     st.caption("在一个地方管理监控目标、Jira 项目，并查看问题、工单和 PR。")
 
-    tabs = st.tabs(
-        [
-            ":material/track_changes: 监控目标",
-            ":material/folder_managed: Jira 项目",
-            ":material/assignment: 问题 / 工单 / PR",
-            ":material/bolt: 操作",
-        ]
-    )
+    sections: list[tuple[str, str]] = [
+        (":material/track_changes: 监控目标", "repos"),
+        (":material/folder_managed: Jira 项目", "jira"),
+        (":material/assignment: 问题 / 工单 / PR", "results"),
+        (":material/bolt: 操作", "actions"),
+    ]
+    labels = [label for label, _ in sections]
 
-    with tabs[0]:
+    picked = st.segmented_control(
+        "分区",
+        labels,
+        default=labels[0],
+        key="console_section",
+        label_visibility="collapsed",
+        width="stretch",
+    )
+    # Clicking the active segment clears it; fall back to the first section
+    # rather than rendering nothing.
+    section = next((key for label, key in sections if label == picked), "repos")
+
+    if section == "repos":
         _render_monitored_repos()
-    with tabs[1]:
+    elif section == "jira":
         _render_jira_projects()
-    with tabs[2]:
+    elif section == "results":
         _render_results()
-    with tabs[3]:
+    elif section == "actions":
         _render_actions()
