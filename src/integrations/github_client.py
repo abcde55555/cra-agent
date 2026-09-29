@@ -305,7 +305,23 @@ class GitHubClient:
             f"/repos/{owner}/{repo}/statuses/{sha}",
             json=payload,
         )
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+        except httpx.HTTPError as e:
+            # A commit status is a badge on the GitHub commit — informational.
+            # It is called before the scan in the polling path, so letting a
+            # failure propagate aborts the scan itself: a run with an App that
+            # lacks "Commit statuses: write" detected the commit and then
+            # scanned nothing. Report it and carry on.
+            logger.warning(
+                "Could not set commit status, continuing",
+                owner=owner,
+                repo=repo,
+                sha=sha[:7],
+                state=state,
+                error=describe_error(e),
+            )
+            return False
 
         logger.debug(
             "Commit status set",
