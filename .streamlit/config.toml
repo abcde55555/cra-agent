@@ -96,6 +96,9 @@ borderColor = "#262c34"
 
 [server]
 headless = true
+# Listen on every interface so the dashboard is reachable from other machines.
+# Override per run with --server.address, which takes precedence over this.
+address = "0.0.0.0"
 
 [browser]
 gatherUsageStats = false
