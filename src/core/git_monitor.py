@@ -47,6 +47,10 @@ class GitMonitor:
         self._repo: Repo | None = None
         self._last_seen: dict[str, str] = {}  # branch -> commit hash
         self._running = False
+        # Woken by stop(), so a shutdown does not have to wait out the whole
+        # poll interval. Without it, SIGTERM left the loop asleep for up to
+        # `poll_interval_seconds` (60 by default) before it noticed.
+        self._stop_event = asyncio.Event()
 
     @property
     def repo(self) -> Repo:
@@ -131,6 +135,7 @@ class GitMonitor:
         This is the main polling loop that runs continuously.
         """
         self._running = True
+        self._stop_event.clear()
         self.initialize()
 
         logger.info(
@@ -148,11 +153,21 @@ class GitMonitor:
                 for commit in new_commits:
                     yield (branch, commit)
 
-            await asyncio.sleep(self.poll_interval_seconds)
+            # Wait out the interval, but return immediately when stop() is
+            # called so shutdown is prompt rather than up to a full interval.
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=self.poll_interval_seconds)
+            except TimeoutError:
+                pass
 
     def stop(self) -> None:
-        """Stop the polling loop."""
+        """Stop the polling loop.
+
+        Also wakes the loop if it is waiting between polls, so the poll_loop
+        generator finishes at once instead of after the interval elapses.
+        """
         self._running = False
+        self._stop_event.set()
         logger.info("Git monitor stopped")
 
     def get_commit_diff(self, commit_hash: str) -> str:
