@@ -59,6 +59,7 @@ class RepoScanner:
         workspace: Path,
         suppression_db: Path,
         github_client: Any | None = None,
+        scanner_config: Any | None = None,
     ) -> None:
         """Initialize the scanner.
 
@@ -67,10 +68,13 @@ class RepoScanner:
             suppression_db: Suppression store used to filter known findings.
             github_client: GitHub App client, used to clone with an
                 installation token so private repositories work.
+            scanner_config: Which scanners run and how. Defaults are used when
+                omitted.
         """
         self.workspace = Path(workspace)
         self.suppression_db = Path(suppression_db)
         self.github_client = github_client
+        self.scanner_config = scanner_config
 
     def _clone_url(self, owner: str, repo: str) -> str:
         """Build a clone URL, authenticated when the GitHub App allows it.
@@ -215,9 +219,14 @@ class RepoScanner:
 
             import asyncio
 
+            cfg = self.scanner_config
             agent = ScannerAgent(
                 repo_path=repo_path,
                 suppression_store=SuppressionStore(db_path=self.suppression_db),
+                enabled_scanners=cfg.enabled if cfg else None,
+                severity_threshold=cfg.severity_threshold if cfg else None,
+                tool_paths=cfg.tool_paths if cfg else None,
+                semgrep_rulesets=cfg.semgrep_rulesets if cfg else None,
             )
             findings = asyncio.run(
                 agent.scan_commit(

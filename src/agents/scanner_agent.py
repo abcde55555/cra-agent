@@ -6,7 +6,7 @@ the findings into a unified list.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from src.core.diff_analyzer import DiffAnalyzer
@@ -73,6 +73,37 @@ class ScannerConfig:
             },
             semgrep_rulesets=[s.strip() for s in settings.semgrep_rulesets.split(",") if s.strip()],
         )
+
+    def with_repository(self, repo_scanners: list[str] | None) -> ScannerConfig:
+        """Narrow the enabled scanners to one repository's choice.
+
+        `config/repos.yaml` carries a scanner list per repository, and that list
+        had no effect: the run always used the global setting. A repository's
+        own choice now wins, with the global value as its default.
+
+        Args:
+            repo_scanners: Scanner names from the repository's configuration, or
+                None/empty to keep the global set.
+
+        Returns:
+            A configuration for that repository.
+        """
+        if not repo_scanners:
+            return self
+
+        valid = [name for name in repo_scanners if name in KNOWN_SCANNERS]
+        if not valid:
+            # The file may name scanners by tool (bandit, semgrep, trivy); the
+            # watchlist translates those, so reaching here means it named
+            # something unknown. Keep the global set rather than running none.
+            logger.warning(
+                "Repository scanner list has no usable names, keeping the global set",
+                configured=repo_scanners,
+                available=list(KNOWN_SCANNERS),
+            )
+            return self
+
+        return replace(self, enabled=valid)
 
 
 class ScannerAgent:
