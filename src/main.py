@@ -16,17 +16,23 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import shutil
 import signal
 import sys
+import uuid
+from datetime import datetime
 from pathlib import Path
 
 from config.settings import get_settings
 from src.agents.orchestrator import CRAOrchestrator
-from src.agents.scanner_agent import ScannerConfig
+from src.agents.scanner_agent import ScannerAgent, ScannerConfig
 from src.analytics.metrics_store import MetricsStore
+from src.analytics.models import ScanMetrics, SeverityDistribution
 from src.core.diff_analyzer import DiffAnalyzer
 from src.core.git_monitor import GitMonitor
 from src.core.github_poller import GitHubPoller
+from src.core.models import ChangeType, FileChange, Finding
+from src.core.watchlist import MonitoredRepo
 from src.integrations.git_client import GitClient
 from src.integrations.github_client import GitHubClient
 from src.integrations.jira_client import JiraClient
@@ -121,6 +127,7 @@ class CRAAgent:
             jira_issue_type=self.settings.jira_issue_type,
             jira_labels=self.settings.jira_label_list,
             jira_component=self.settings.jira_component,
+            fixer_branch_prefix=self.settings.fixer_branch_prefix,
             scanner_config=ScannerConfig.from_settings(self.settings),
         )
 
@@ -338,6 +345,14 @@ class GitHubPollingAgent:
     ) -> None:
         """Handle a new commit detected by the poller.
 
+        The scanning itself is delegated to `ScannerAgent`, the implementation
+        every other mode uses. This method used to shell out to scanners inline,
+        behind guards that read `repo_config["scanners"]` for the tool names the
+        shipped configuration carries — but the watchlist rewrites those to
+        scanner categories as it loads them, so the guards never matched: every
+        commit ran no scanner and still reported a green "Found 0 issues" back
+        to GitHub.
+
         Args:
             owner: Repository owner.
             repo: Repository name.
@@ -345,9 +360,6 @@ class GitHubPollingAgent:
             commit: Commit data from GitHub API.
             repo_config: Repository configuration.
         """
-        import uuid
-        from datetime import datetime
-
         commit_sha = commit.get("sha", "")
         author = commit.get("commit", {}).get("author", {}).get("name", "")
         scan_id = str(uuid.uuid4())
@@ -361,21 +373,10 @@ class GitHubPollingAgent:
             author=author,
         )
 
-        # Set pending status on GitHub
-        await self.github_client.set_commit_status(
-            owner=owner,
-            repo=repo,
-            sha=commit_sha,
-            state="pending",
-            description="CRA-AGENT scan in progress...",
-            context="cra-agent/security",
-        )
-
-        # Initialize metrics store
-        from src.analytics.metrics_store import MetricsStore
-        from src.analytics.models import ScanMetrics, SeverityDistribution
-
-        metrics_store = MetricsStore(Path("./data/metrics.db"))
+        # Use the configured metrics database. A fixed path here meant a
+        # deployment that points the setting elsewhere had its scans written to
+        # one file and the dashboard reading another.
+        metrics_store = MetricsStore(db_path=Path(self.settings.metrics_db_path))
 
         try:
             # Clone/update repo locally
@@ -396,36 +397,7 @@ class GitHubPollingAgent:
                 sha=commit_sha,
             )
 
-            if not files:
-                logger.info("No files changed", commit=commit_sha[:7])
-                await self.github_client.set_commit_status(
-                    owner=owner,
-                    repo=repo,
-                    sha=commit_sha,
-                    state="success",
-                    description="No files to scan",
-                    context="cra-agent/security",
-                )
-
-                # Record scan metrics (no files)
-                scan_metrics = ScanMetrics(
-                    scan_id=scan_id,
-                    commit_hash=commit_sha,
-                    branch=branch,
-                    started_at=scan_start,
-                    completed_at=datetime.utcnow(),
-                    duration_seconds=(datetime.utcnow() - scan_start).total_seconds(),
-                    files_scanned=0,
-                    findings_count=0,
-                    scanners_used=[],
-                    errors=[],
-                )
-                metrics_store.record_scan(scan_metrics)
-                return
-
             # Create file changes for scanning
-            from src.core.models import ChangeType, FileChange
-
             file_changes = []
             for f in files:
                 status = f.get("status", "modified")
@@ -440,116 +412,106 @@ class GitHubPollingAgent:
                         file_path=f.get("filename", ""),
                         change_type=change_type,
                         file_extension=Path(f.get("filename", "")).suffix,
-                        patch=f.get("patch", ""),
                     )
                 )
 
-            # Run actual scanners on the cloned repo
-            findings_count = 0
-            scanners_used = []
-            errors = []
+            # Scan the clone with the real ScannerAgent, so this mode runs what
+            # every other mode runs. The repository's own scanner list wins over
+            # the global one, as it does for a scan started from the panel.
+            scanner_config = ScannerConfig.from_settings(self.settings).with_repository(
+                MonitoredRepo.from_yaml(repo_config).scanners
+            )
+            scanner_agent = ScannerAgent(
+                repo_path=repo_path,
+                suppression_store=self.suppression_store,
+                enabled_scanners=scanner_config.enabled,
+                severity_threshold=scanner_config.severity_threshold,
+                tool_paths=scanner_config.tool_paths,
+                semgrep_rulesets=scanner_config.semgrep_rulesets,
+            )
+
+            # Why there was nothing to check, if that is what happened. Kept
+            # apart from `errors` because the two mean different things to
+            # whoever reads the badge: a repository that changed only its README
+            # has not failed a security check.
+            unscanned: list[str] = []
+            # Failures that make the result untrustworthy: a misconfiguration, or
+            # a scanner whose tool is not installed. A scanner that raises is
+            # caught inside ScannerAgent and returns no findings, which is
+            # indistinguishable from a clean file, so what can be checked from
+            # outside is checked here instead. A missing executable is the usual
+            # reason a scanner "finds nothing".
+            errors: list[str] = []
+            scanners_run = [s for s in scanner_agent.scanners if s.is_applicable(file_changes)]
+
+            if not files:
+                unscanned.append("no changed files to scan")
+            elif not scanner_agent.scanners:
+                errors.append(f"no scanner enabled (configured: {repo_config.get('scanners') or 'none'})")
+            elif not scanners_run:
+                unscanned.append("no scanner applies to the changed files")
+            else:
+                for scanner in scanners_run:
+                    tool = scanner_config.tool_paths.get(scanner.name(), "")
+                    if tool and not shutil.which(tool):
+                        errors.append(f"{scanner.name()}: {tool} not found")
+
+            # Nothing was checked, so nothing is reported on the commit. GitHub's
+            # four commit states (error/failure/pending/success) all assert a
+            # result, so omitting the status is the only way to say "not
+            # checked". Reporting this as "error" marked every docs-only commit
+            # with a red cross, and a badge that is red for no reason stops
+            # being read — after which a real finding goes unnoticed too.
+            # The reason is still recorded, so the dashboard can tell "found
+            # nothing" apart from "did not run".
+            if unscanned:
+                metrics_store.record_scan(
+                    ScanMetrics(
+                        scan_id=scan_id,
+                        commit_hash=commit_sha,
+                        branch=branch,
+                        started_at=scan_start,
+                        completed_at=datetime.utcnow(),
+                        duration_seconds=(datetime.utcnow() - scan_start).total_seconds(),
+                        files_scanned=len(file_changes),
+                        findings_count=0,
+                        scanners_used=[],
+                        # `skip_reason`, not `errors`: nothing was checked, so
+                        # nothing failed, and the dashboard's success rate should
+                        # stay about the scans that ran. The reason is kept so
+                        # "found nothing" and "did not run" stay distinguishable.
+                        skip_reason=unscanned[0],
+                    )
+                )
+                logger.info(
+                    "Nothing to scan",
+                    commit=commit_sha[:7],
+                    files=len(file_changes),
+                    reason=unscanned[0],
+                )
+                return
+
+            # Something is about to be checked, so the badge can show progress.
+            await self.github_client.set_commit_status(
+                owner=owner,
+                repo=repo,
+                sha=commit_sha,
+                state="pending",
+                description="CRA-AGENT scan in progress...",
+                context="cra-agent/security",
+            )
+
+            findings: list[Finding] = await scanner_agent.scan_commit(
+                commit_info={"hash": commit_sha, "branch": branch},
+                changed_files=[fc.model_dump() for fc in file_changes],
+            )
+
+            findings_count = len(findings)
             severity_dist = SeverityDistribution()
-
-            # Try to run bandit for Python files
-            python_files = [f for f in file_changes if f.file_extension == ".py"]
-            if python_files and "bandit" in repo_config.get("scanners", []):
-                try:
-                    import shutil
-                    import subprocess
-                    import tempfile
-
-                    bandit_path = shutil.which("bandit") or "bandit"
-                    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
-                        bandit_output_path = tmp.name
-
-                    subprocess.run(
-                        [
-                            bandit_path,
-                            "-r",
-                            str(repo_path),
-                            "-f",
-                            "json",
-                            "-o",
-                            bandit_output_path,
-                        ],
-                        capture_output=True,
-                        text=True,
-                        timeout=60,
-                    )
-                    scanners_used.append("bandit")
-                    # Parse bandit results if available
-                    try:
-                        import json
-
-                        with open(bandit_output_path) as f:
-                            bandit_data = json.load(f)
-                        findings = bandit_data.get("results", [])
-                        findings_count += len(findings)
-                        for finding in findings:
-                            severity = finding.get("issue_severity", "").lower()
-                            if severity == "high":
-                                severity_dist.high += 1
-                            elif severity == "medium":
-                                severity_dist.medium += 1
-                            elif severity == "low":
-                                severity_dist.low += 1
-                    except Exception as parse_error:
-                        logger.debug("Failed to parse bandit output", error=str(parse_error))
-                    finally:
-                        Path(bandit_output_path).unlink(missing_ok=True)
-                except Exception as e:
-                    errors.append(f"bandit: {str(e)}")
-                    logger.warning("Bandit scan failed", error=str(e))
-
-            # Try to run gitleaks for secrets
-            if "gitleaks" in repo_config.get("scanners", []):
-                try:
-                    import shutil
-                    import subprocess
-                    import tempfile
-
-                    gitleaks_path = shutil.which("gitleaks") or "gitleaks"
-                    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
-                        gitleaks_output_path = tmp.name
-
-                    subprocess.run(
-                        [
-                            gitleaks_path,
-                            "detect",
-                            "--source",
-                            str(repo_path),
-                            "--report-format",
-                            "json",
-                            "--report-path",
-                            gitleaks_output_path,
-                        ],
-                        capture_output=True,
-                        text=True,
-                        timeout=60,
-                    )
-                    scanners_used.append("gitleaks")
-                    # Parse gitleaks results if available
-                    try:
-                        import json
-
-                        with open(gitleaks_output_path) as f:
-                            gitleaks_data = json.load(f)
-                        findings = gitleaks_data.get("leaks", [])
-                        findings_count += len(findings)
-                        for _finding in findings:
-                            severity_dist.high += 1  # Secrets are typically high severity
-                    except Exception as parse_error:
-                        logger.debug("Failed to parse gitleaks output", error=str(parse_error))
-                    finally:
-                        Path(gitleaks_output_path).unlink(missing_ok=True)
-                except Exception as e:
-                    errors.append(f"gitleaks: {str(e)}")
-                    logger.warning("Gitleaks scan failed", error=str(e))
-
-            # If no scanners ran, use default file count
-            if not scanners_used:
-                scanners_used = ["file_scan"]
-                findings_count = 0
+            for finding in findings:
+                # The distribution's fields are named after the severity values.
+                severity_dist_name = finding.severity.value
+                setattr(severity_dist, severity_dist_name, getattr(severity_dist, severity_dist_name) + 1)
 
             # Record scan metrics
             scan_metrics = ScanMetrics(
@@ -562,7 +524,7 @@ class GitHubPollingAgent:
                 files_scanned=len(file_changes),
                 findings_count=findings_count,
                 severity_distribution=severity_dist,
-                scanners_used=scanners_used,
+                scanners_used=[s.name() for s in scanners_run],
                 errors=errors,
             )
             metrics_store.record_scan(scan_metrics)
@@ -572,17 +534,29 @@ class GitHubPollingAgent:
                 commit=commit_sha[:7],
                 files=len(file_changes),
                 findings=findings_count,
-                scanners=scanners_used,
+                scanners=[s.name() for s in scanners_run],
+                errors=len(errors),
             )
 
-            # Set success status
-            status_state = "success" if findings_count == 0 else "failure"
+            # A green check means "scanned and clean". A scanner that could not
+            # run makes the result untrustworthy, so that is an error rather than
+            # a pass however few findings came back.
+            if errors:
+                status_state = "error"
+                description = f"Scan failed: {errors[0]}"
+            elif findings_count == 0:
+                status_state = "success"
+                description = f"No issues found in {len(file_changes)} files"
+            else:
+                status_state = "failure"
+                description = f"Found {findings_count} issues in {len(file_changes)} files"
+
             await self.github_client.set_commit_status(
                 owner=owner,
                 repo=repo,
                 sha=commit_sha,
                 state=status_state,
-                description=f"Found {findings_count} issues in {len(file_changes)} files",
+                description=description,
                 context="cra-agent/security",
             )
 
