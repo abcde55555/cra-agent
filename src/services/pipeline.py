@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from src.agents.orchestrator import CRAOrchestrator
+from src.agents.scanner_agent import ScannerConfig
 from src.analytics.metrics_store import MetricsStore
 from src.core.diff_analyzer import DiffAnalyzer
 from src.core.git_monitor import GitMonitor
@@ -100,6 +101,7 @@ class PipelineRunner:
             jira_issue_type=s.jira_issue_type,
             jira_labels=s.jira_label_list,
             jira_component=s.jira_component,
+            scanner_config=ScannerConfig.from_settings(s),
         )
 
     def run_commit(self, repo_path: Path, commit_hash: str, branch: str = "") -> PipelineOutcome:

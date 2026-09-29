@@ -84,6 +84,9 @@ class Settings(BaseSettings):
     semgrep_path: str = "semgrep"
     pip_audit_path: str = "pip-audit"
     gitleaks_path: str = "gitleaks"
+    # Comma-separated semgrep rulesets. These reach the scanner; before, the
+    # rulesets were fixed in code and the value here was ignored.
+    semgrep_rulesets: str = "p/owasp-top-ten,p/cwe-top-25"
     severity_threshold: Literal["critical", "high", "medium", "low", "info"] = "medium"
 
     @property

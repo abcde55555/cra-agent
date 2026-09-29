@@ -6,20 +6,73 @@ the findings into a unified list.
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from src.core.diff_analyzer import DiffAnalyzer
-from src.core.models import FileChange, Finding
+from src.core.models import FileChange, Finding, Severity
 from src.scanners.dependency_scanner import DependencyScanner
 from src.scanners.sast_scanner import SASTScanner
 from src.scanners.secrets_scanner import SecretsScanner
 from src.scanners.suppression_store import SuppressionStore
 from src.utils.logger import get_logger
 
+# Scanner categories the code implements. Named here so callers can validate
+# against them rather than passing a name nothing recognises.
+KNOWN_SCANNERS = ("dependency", "sast", "secrets")
+
 if TYPE_CHECKING:
     from pathlib import Path
 
 logger = get_logger(__name__)
+
+
+@dataclass
+class ScannerConfig:
+    """How the scanners are configured for a run.
+
+    Exists because these values reach the scanners through three layers
+    (settings → orchestrator → ScannerAgent), and each layer previously dropped
+    them: the scanners accept a threshold, rulesets and tool paths, but were
+    constructed with none of them, so `.env` had no effect and looked like the
+    scanner had simply found nothing.
+    """
+
+    enabled: list[str] = field(default_factory=lambda: list(KNOWN_SCANNERS))
+    severity_threshold: Severity | None = None
+    tool_paths: dict[str, str] = field(default_factory=dict)
+    semgrep_rulesets: list[str] = field(default_factory=list)
+
+    @classmethod
+    def from_settings(cls, settings: Any) -> ScannerConfig:
+        """Build from application settings.
+
+        Args:
+            settings: Application settings.
+
+        Returns:
+            The configured scanners.
+        """
+        try:
+            threshold = Severity(settings.severity_threshold)
+        except ValueError:
+            logger.warning(
+                "Unrecognised severity threshold, using each scanner's default",
+                value=settings.severity_threshold,
+                valid=[s.value for s in Severity],
+            )
+            threshold = None
+
+        return cls(
+            enabled=list(settings.scanner_list) or list(KNOWN_SCANNERS),
+            severity_threshold=threshold,
+            tool_paths={
+                "dependency": settings.pip_audit_path,
+                "sast": settings.semgrep_path,
+                "secrets": settings.gitleaks_path,
+            },
+            semgrep_rulesets=[s.strip() for s in settings.semgrep_rulesets.split(",") if s.strip()],
+        )
 
 
 class ScannerAgent:
@@ -37,48 +90,106 @@ class ScannerAgent:
         repo_path: Path,
         suppression_store: SuppressionStore,
         enabled_scanners: list[str] | None = None,
+        severity_threshold: Severity | None = None,
+        tool_paths: dict[str, str] | None = None,
+        semgrep_rulesets: list[str] | None = None,
     ) -> None:
         """Initialize the scanner agent.
 
         Args:
             repo_path: Path to the git repository.
             suppression_store: Suppression rules store.
-            enabled_scanners: List of scanner names to enable.
+            enabled_scanners: Scanner names to enable. Defaults to all three
+                the code implements.
+            severity_threshold: Minimum severity each scanner reports.
+                Defaults to each scanner's own.
+            tool_paths: Executable per scanner, e.g. {"sast": "/usr/bin/semgrep"}.
+                Use this when a tool is not on PATH.
+            semgrep_rulesets: Semgrep rulesets to run.
         """
         self.repo_path = repo_path
         self.suppression_store = suppression_store
         self.diff_analyzer = DiffAnalyzer(repo_path)
 
         # Initialize scanners
-        self.scanners = self._initialize_scanners(enabled_scanners)
+        self.scanners = self._initialize_scanners(
+            enabled_scanners,
+            severity_threshold=severity_threshold,
+            tool_paths=tool_paths or {},
+            semgrep_rulesets=semgrep_rulesets,
+        )
 
         logger.info(
             "Scanner agent initialized",
             scanners=[s.name() for s in self.scanners],
+            severity_threshold=severity_threshold.value if severity_threshold else "per-scanner",
         )
 
-    def _initialize_scanners(self, enabled: list[str] | None) -> list:
+    def _initialize_scanners(
+        self,
+        enabled: list[str] | None,
+        *,
+        severity_threshold: Severity | None,
+        tool_paths: dict[str, str],
+        semgrep_rulesets: list[str] | None,
+    ) -> list:
         """Initialize configured scanners.
 
         Args:
-            enabled: List of scanner names to enable.
+            enabled: Scanner names to enable.
+            severity_threshold: Minimum severity, or None for each scanner's own
+                default.
+            tool_paths: Executable per scanner name.
+            semgrep_rulesets: Semgrep rulesets to run.
 
         Returns:
             List of initialized scanner instances.
         """
         if enabled is None:
-            enabled = ["dependency", "sast", "secrets"]
+            enabled = list(KNOWN_SCANNERS)
+
+        # Only pass what the caller actually set, so a scanner keeps its own
+        # default where nothing was configured — the secrets scanner's default
+        # threshold is HIGH while the others are MEDIUM.
+        common: dict[str, object] = {}
+        if severity_threshold is not None:
+            common["severity_threshold"] = severity_threshold
 
         scanners = []
 
         if "dependency" in enabled:
-            scanners.append(DependencyScanner(repo_path=self.repo_path))
+            scanners.append(
+                DependencyScanner(
+                    repo_path=self.repo_path,
+                    pip_audit_path=tool_paths.get("dependency", "pip-audit"),
+                    **common,
+                )
+            )
 
         if "sast" in enabled:
-            scanners.append(SASTScanner(repo_path=self.repo_path))
+            sast_kwargs: dict[str, object] = {"semgrep_path": tool_paths.get("sast", "semgrep")}
+            if semgrep_rulesets:
+                sast_kwargs["rulesets"] = semgrep_rulesets
+            scanners.append(SASTScanner(repo_path=self.repo_path, **sast_kwargs, **common))
 
         if "secrets" in enabled:
-            scanners.append(SecretsScanner(repo_path=self.repo_path))
+            scanners.append(
+                SecretsScanner(
+                    repo_path=self.repo_path,
+                    gitleaks_path=tool_paths.get("secrets", "gitleaks"),
+                    **common,
+                )
+            )
+
+        unknown = [name for name in enabled if name not in KNOWN_SCANNERS]
+        if unknown:
+            # Naming a scanner that does not exist used to be silent, which
+            # reads as "that scanner ran and found nothing".
+            logger.warning(
+                "Ignoring unknown scanner names",
+                unknown=unknown,
+                available=list(KNOWN_SCANNERS),
+            )
 
         return scanners
 

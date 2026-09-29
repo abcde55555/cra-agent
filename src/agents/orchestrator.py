@@ -18,7 +18,7 @@ from langgraph.graph import END, StateGraph
 
 from src.agents.fixer_agent import FixerAgent
 from src.agents.jira_agent import JiraAgent
-from src.agents.scanner_agent import ScannerAgent
+from src.agents.scanner_agent import ScannerAgent, ScannerConfig
 from src.agents.triage_agent import TriageAgent
 from src.analytics.models import FindingMetrics, ScanMetrics, SeverityDistribution
 from src.core.models import ActionType, AgentState
@@ -116,6 +116,7 @@ class CRAOrchestrator:
         jira_issue_type: str = "Bug",
         jira_labels: list[str] | None = None,
         jira_component: str = "Security",
+        scanner_config: ScannerConfig | None = None,
     ) -> None:
         """Initialize the orchestrator.
 
@@ -134,6 +135,9 @@ class CRAOrchestrator:
             jira_labels: Labels applied to created tickets.
             jira_component: Component for created tickets. Jira rejects a
                 component the project does not define, so pass "" to omit it.
+            scanner_config: Which scanners run and how they are configured.
+                Defaults are used when omitted, which is what the settings
+                fall back to as well.
         """
         self.repo_path = repo_path
         self.llm_client = llm_client
@@ -146,6 +150,10 @@ class CRAOrchestrator:
         self.scanner_agent = ScannerAgent(
             repo_path=repo_path,
             suppression_store=suppression_store,
+            enabled_scanners=scanner_config.enabled if scanner_config else None,
+            severity_threshold=scanner_config.severity_threshold if scanner_config else None,
+            tool_paths=scanner_config.tool_paths if scanner_config else None,
+            semgrep_rulesets=scanner_config.semgrep_rulesets if scanner_config else None,
         )
         self.triage_agent = TriageAgent(llm_client=llm_client)
         self.jira_agent = JiraAgent(
