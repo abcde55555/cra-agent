@@ -11,6 +11,7 @@ Run with: streamlit run src/dashboard/app.py
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -24,7 +25,7 @@ import streamlit as st
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 from src.analytics.metrics_store import MetricsStore
-from src.dashboard.filters import render_finding_filters, severity_badge
+from src.dashboard.filters import SEVERITIES, render_finding_filters, severity_badge
 
 # Page config
 st.set_page_config(
@@ -234,9 +235,31 @@ def render_overview() -> None:
     # per row on a narrow window instead of squeezing every card.
     with st.container(horizontal=True):
         st.metric("发现问题", summary.total_findings, border=True)
-        st.metric("处置有效率", f"{summary.overall_effectiveness * 100:.0f}%", border=True)
-        st.metric("节省工时", f"{summary.time_saved_hours:.1f}h", border=True)
-        st.metric("已合并 PR", summary.total_prs_merged, border=True)
+        # The next three are derived numbers, not measurements, and each is
+        # labelled or explained as such — the store computes them from counts
+        # it holds and nothing verifies them against the outside world.
+        st.metric(
+            "处置有效率（估算）",
+            f"{summary.overall_effectiveness * 100:.0f}%",
+            border=True,
+            help="「已建工单比例」与「已修复比例」两项的平均值，用于粗略反映处置进展，不是实测指标。",
+        )
+        st.metric(
+            "节省工时（估算）",
+            f"{summary.time_saved_hours:.1f}h",
+            border=True,
+            help="按每个工单 0.25 小时、每次修复 2 小时折算的固定系数估算，不是记录下来的实际工时。",
+        )
+        st.metric(
+            "已提交 PR",
+            summary.total_prs_merged,
+            border=True,
+            # The field counts findings carrying a pr_url, and nothing ever asks
+            # GitHub whether the pull request was merged — the merged-PR label
+            # claimed a fact the database does not hold.
+            help="记录了 PR 链接的问题数量，不代表这些 PR 已合并（看板不查询合并状态）。"
+            "未配置 GitHub App 时，记录下来的可能是 compare 链接而非真正的 PR。",
+        )
 
     st.caption(f"其中今日新增 {summary.findings_today} 条，本周 {summary.findings_this_week} 条。")
 
@@ -413,12 +436,11 @@ def render_findings() -> None:
         st.metric("已修复", fixed, f"{fixed / denom * 100:.0f}% 覆盖", delta_color="off", border=True)
     with col4:
         suppressed_count = sum(1 for f in findings if f.suppressed)
+        st.metric("已抑制", suppressed_count, border=True)
 
     if not findings:
         st.info("当前筛选条件下没有结果，试试放宽「更多筛选」里的条件。")
         return
-
-        st.metric("已抑制", suppressed_count, border=True)
 
     st.markdown("---")
     st.markdown("### 命中的漏洞")
@@ -456,7 +478,10 @@ def render_findings() -> None:
                 "Detected": finding.detected_at.strftime("%Y-%m-%d"),
                 "Ticket": finding.ticket_key or "-",
                 "Fixed": "是" if finding.fix_completed_at else "否",
-                "Suppressed": "已抑制" if finding.suppressed else "是",
+                # "是/否" under the column heading, matching the Fixed column:
+                # the previous pair read "已抑制" or "是", so a finding that was
+                # *not* suppressed claimed to be.
+                "Suppressed": "是" if finding.suppressed else "否",
             }
         )
 
@@ -506,8 +531,19 @@ def render_euvd() -> None:
     with st.container(horizontal=True):
         st.metric("接入状态", "未接入" if not client_wired else "已接入", border=True)
         st.metric("上报开关", "试运行" if settings.euvd_dry_run else "真实上报", border=True)
-        st.metric("自动同步", "已开启" if settings.euvd_auto_sync else "已关闭", border=True)
-        st.metric("同步间隔", f"{settings.euvd_refresh_interval_hours} 小时", border=True)
+        # These two are values read out of .env, and nothing acts on them: no
+        # scheduler is started anywhere in the codebase, so no periodic sync
+        # happens at any interval. They were shown as status ("已开启"), which
+        # read as a running job — say instead what they are.
+        st.metric(
+            "自动同步",
+            "已配置开启（未生效）" if settings.euvd_auto_sync else "已配置关闭",
+            border=True,
+        )
+        st.metric("同步间隔", f"{settings.euvd_refresh_interval_hours} 小时（未生效）", border=True)
+    st.caption(
+        "「自动同步」与「同步间隔」是 `.env` 里的配置值。当前代码里没有任何地方启动定时任务，因此不会按该间隔自动同步。"
+    )
 
     st.markdown("#### 接口地址")
     st.markdown(
@@ -532,6 +568,67 @@ def render_euvd() -> None:
             ]
         )
     )
+
+
+def run_panel_scan(repo_name: str, branch: str, scanners: list[str] | None = None) -> None:
+    """Clone one repository, scan its latest commit, and report the result.
+
+    This is the service the 控制台 → 操作 section already used, so the button
+    behind this does what its label says. What it replaces ran a subprocess
+    that listed a commit and cloned the repository, never invoked a scanner,
+    and then announced that a scan had been triggered.
+
+    Scanning is all it does — no LLM triage, no Jira ticket, no pull request —
+    and it writes nothing to the metrics database, so what is shown here is the
+    only record of the run. The full pipeline belongs to the agent.
+
+    Args:
+        repo_name: "owner/repo".
+        branch: Branch to scan.
+        scanners: Scanner names from `config/repos.yaml` for this repository;
+            the global set from settings is used when empty.
+    """
+    from config.settings import get_settings
+    from src.agents.scanner_agent import ScannerConfig
+    from src.dashboard.console import github_client
+    from src.services.repo_scanner import RepoScanner
+
+    settings = get_settings()
+    # The repository's own scanner list wins over the global one, so a scan
+    # started here runs what the 控制台 shows for the same repository.
+    scanner_config = ScannerConfig.from_settings(settings).with_repository(scanners)
+    scanner = RepoScanner(
+        workspace=Path("./repos"),
+        suppression_db=Path(settings.suppression_db_path),
+        github_client=github_client(),
+        scanner_config=scanner_config,
+    )
+
+    st.caption(f"将使用扫描器：{'、'.join(scanner_config.enabled)}")
+    with st.spinner(f"正在克隆并扫描 {repo_name}（{branch}）…"):
+        outcome = scanner.scan(repo_name, branch)
+
+    if not outcome.ok:
+        st.error(f"{repo_name} 扫描失败：{outcome.error}")
+        return
+
+    st.success(
+        f"{repo_name} 扫描完成 —— 提交 `{outcome.commit_hash[:7]}`"
+        f"（{outcome.commit_message[:60]}），检查了 {outcome.files_scanned} 个改动文件。"
+    )
+    if not outcome.findings:
+        st.info("这个提交没有发现问题。")
+    else:
+        counts = outcome.severity_counts
+        summary = "　".join(f"{severity_badge(s)} **{counts[s]}**" for s in SEVERITIES if s in counts)
+        st.markdown(f"**发现 {len(outcome.findings)} 个问题**　{summary}")
+        for finding in outcome.findings:
+            with st.expander(f"{finding.get('vuln_id') or finding['scanner']} — {finding['title'][:70]}"):
+                st.markdown(f"**位置**　`{finding['file_path']}:{finding['line_start']}`")
+                st.markdown(f"**扫描器**　{finding['scanner']}")
+                st.markdown(f"**描述**　{finding['description'][:400]}")
+
+    st.caption("只运行了扫描器，结果不写入数据库。要建工单、开 PR，请到「控制台 → 操作」跑完整流水线。")
 
 
 def render_github() -> None:
@@ -609,73 +706,11 @@ def render_github() -> None:
                 st.markdown(f"**Cloned Locally:** {'Yes' if is_cloned else 'No'}")
 
             with col2:
-                if st.button(":material/search: 立即扫描", key=f"scan_{i}"):
-                    with st.spinner(f"Scanning {repo_name}..."):
-                        import subprocess
-
-                        scan_cmd = [
-                            sys.executable,
-                            "-c",
-                            f'''
-import asyncio
-import sys
-sys.path.insert(0, "{Path(__file__).parent.parent.parent}")
-
-from src.integrations.github_client import GitHubClient
-from config.settings import get_settings
-
-async def scan():
-    settings = get_settings()
-    client = GitHubClient(
-        app_id=settings.github_app_id,
-        private_key=settings.github_private_key,
-        installation_id=settings.github_installation_id,
-    )
-
-    commits = await client.list_recent_commits(
-        owner="{repo_name.split("/")[0]}",
-        repo="{repo_name.split("/")[1]}",
-        branch="{branches[0]}",
-        limit=1,
-    )
-
-    if commits:
-        commit = commits[0]
-        print(f"Latest commit: {{commit['sha'][:7]}}")
-        print(f"Message: {{commit['commit']['message'][:50]}}")
-
-        from pathlib import Path
-        repos_dir = Path("./repos")
-        repos_dir.mkdir(exist_ok=True)
-
-        repo_path = client.clone_repo(
-            owner="{repo_name.split("/")[0]}",
-            repo="{repo_name.split("/")[1]}",
-            target_dir=repos_dir,
-            branch="{branches[0]}",
-        )
-        print(f"Repo cloned to: {{repo_path}}")
-
-    await client.close()
-
-asyncio.run(scan())
-print("Scan triggered successfully!")
-''',
-                        ]
-
-                        result = subprocess.run(scan_cmd, capture_output=True, text=True)
-
-                        if result.returncode == 0:
-                            st.success(f"已触发 {repo_name} 的扫描。")
-                            st.code(result.stdout)
-                        else:
-                            st.error(f"扫描失败：{result.stderr}")
+                scan_clicked = st.button(":material/search: 立即扫描", key=f"scan_{i}")
 
                 if not is_cloned:
                     if st.button(":material/download: 克隆", key=f"clone_{i}"):
                         with st.spinner(f"Cloning {repo_name}..."):
-                            import subprocess
-
                             clone_cmd = [
                                 "git",
                                 "clone",
@@ -690,6 +725,11 @@ print("Scan triggered successfully!")
                             else:
                                 st.error(f"克隆失败：{result.stderr}")
 
+            # A scan reports a list of findings, which needs the width of the
+            # row rather than the button's narrow column.
+            if scan_clicked:
+                run_panel_scan(repo_name, branches[0] if branches else "main", scanners)
+
     st.markdown("---")
     st.markdown("### 快捷操作")
 
@@ -702,40 +742,80 @@ print("Scan triggered successfully!")
 
     with col2:
         if st.button("克隆全部仓库"):
-            with st.spinner("Cloning all repositories..."):
-                import subprocess
+            repos_dir.mkdir(exist_ok=True)
 
-                repos_dir.mkdir(exist_ok=True)
+            # Per-repository reporting: git exits non-zero for a missing
+            # repository, a bad credential or no network, and the previous
+            # version discarded the exit code and then announced that every
+            # repository had been cloned.
+            cloned: list[str] = []
+            failed: list[tuple[str, str]] = []
+            skipped: list[str] = []
 
-                for repo in repositories:
-                    repo_name = repo.get("name", "")
-                    repo_short_name = repo_name.split("/")[-1] if "/" in repo_name else repo_name
+            progress = st.progress(0.0, text="准备克隆…")
+            todo = [r for r in repositories if r.get("name")]
+            for done, repo in enumerate(todo, start=1):
+                repo_name = repo.get("name", "")
+                repo_short_name = repo_name.split("/")[-1] if "/" in repo_name else repo_name
+                progress.progress(done / len(todo), text=f"克隆 {repo_name}…")
 
-                    if repo_short_name not in cloned_repos:
-                        clone_cmd = [
-                            "git",
-                            "clone",
-                            f"https://github.com/{repo_name}.git",
-                            str(repos_dir / repo_short_name),
-                        ]
-                        subprocess.run(clone_cmd, capture_output=True)
+                if repo_short_name in cloned_repos:
+                    skipped.append(repo_name)
+                    continue
 
-                st.success("全部仓库已克隆。")
-                st.rerun()
+                clone_cmd = [
+                    "git",
+                    "clone",
+                    f"https://github.com/{repo_name}.git",
+                    str(repos_dir / repo_short_name),
+                ]
+                result = subprocess.run(clone_cmd, capture_output=True, text=True)
+
+                if result.returncode == 0:
+                    cloned.append(repo_name)
+                else:
+                    # git writes the reason to stderr; keep the last line, which
+                    # is the error itself rather than the progress above it.
+                    reason = (result.stderr or "").strip().splitlines()
+                    failed.append((repo_name, reason[-1] if reason else "git 未返回错误信息"))
+            progress.empty()
+
+            if cloned:
+                st.success(f"已克隆 {len(cloned)} 个仓库：" + "、".join(f"`{n}`" for n in cloned))
+            if skipped:
+                st.caption(f"{len(skipped)} 个仓库本地已存在，跳过：" + "、".join(f"`{n}`" for n in skipped))
+            for repo_name, reason in failed:
+                st.error(f"`{repo_name}` 克隆失败：{reason}")
+            if not cloned and not failed:
+                st.info("没有需要克隆的仓库。")
+            if cloned:
+                # No st.rerun() here: it would drop the list above before it
+                # could be read, and with several repositories the interesting
+                # part is often the one that failed. The 已克隆 states update on
+                # the next interaction.
+                st.caption("上方的「已克隆」状态会在下次刷新后更新。")
 
     with col3:
         if st.button(":material/search: 扫描全部仓库", type="primary"):
-            with st.spinner("Scanning all repositories..."):
-                import subprocess
-
-                for repo in repositories:
-                    if repo.get("enabled", True):
-                        repo_name = repo.get("name", "")
-                        st.info(f"Scanning {repo_name}...")
-                        subprocess.Popen([sys.executable, "scripts/run_github_polling.py"])
-                        break
-
-                st.success("已触发全部仓库扫描。")
+            enabled = [r for r in repositories if r.get("enabled", True)]
+            if not enabled:
+                st.info("没有启用的仓库。先在 `config/repos.yaml` 里启用一个。")
+            else:
+                # One scan after another in this page, not the polling agent:
+                # the previous version started scripts/run_github_polling.py —
+                # a process that runs until stopped — and, because of a `break`
+                # in the loop, did it once and reported that every repository
+                # had been scanned. A scan keeps whichever branch the
+                # repository lists first.
+                st.caption(
+                    f"将依次扫描 {len(enabled)} 个仓库的最近提交，可能需要一段时间。"
+                    "完整流水线（评估 + 建单 + 修复）不在这里跑。"
+                )
+                for repo in enabled:
+                    repo_name = repo.get("name", "")
+                    branches = repo.get("branches") or ["main"]
+                    st.markdown(f"#### `{repo_name}`")
+                    run_panel_scan(repo_name, branches[0], repo.get("scanners") or None)
 
     st.markdown("---")
     st.markdown("### GitHub App 状态")

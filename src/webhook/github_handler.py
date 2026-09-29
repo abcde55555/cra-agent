@@ -185,9 +185,14 @@ class GitHubWebhookHandler:
             commit_message = commit.get("message", "")
             commit_author = commit.get("author", {})
 
-            # Build commit info
+            # Build commit info. The field is `hash`/`short_hash` — there is no
+            # `sha` field, and because the model ignores unknown keys the old
+            # `sha=` was dropped silently while pydantic rejected the
+            # construction for the two missing required fields. That exception
+            # escaped handle_event and the server answered 500 to every push.
             commit_info = CommitInfo(
-                sha=commit_sha,
+                hash=commit_sha,
+                short_hash=commit_sha[:7],
                 message=commit_message,
                 author=commit_author.get("name", ""),
                 author_email=commit_author.get("email", ""),
@@ -380,7 +385,6 @@ class GitHubWebhookHandler:
                         change_type=change_type,
                         file_extension=Path(f.get("filename", "")).suffix,
                         language=self._detect_language(f.get("filename", "")),
-                        patch=f.get("patch", ""),
                     )
                 )
 
@@ -393,8 +397,10 @@ class GitHubWebhookHandler:
                     branch=head_ref,
                 )
 
+                # Same field names as above: `hash`/`short_hash`, not `sha`.
                 commit_info = CommitInfo(
-                    sha=head_sha,
+                    hash=head_sha,
+                    short_hash=head_sha[:7],
                     message=f"PR #{pr_number}: {pr_title}",
                     author=pr.get("user", {}).get("login", ""),
                     author_email="",

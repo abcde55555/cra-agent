@@ -41,11 +41,26 @@ class ScanMetrics(BaseModel):
     severity_distribution: SeverityDistribution = Field(default_factory=SeverityDistribution)
     scanners_used: list[str] = Field(default_factory=list, description="Scanners that ran")
     errors: list[str] = Field(default_factory=list, description="Errors during scan")
+    # Set when the scan was skipped because there was nothing to check — a
+    # commit that touched only documentation, say. Distinct from `errors`: a
+    # repository that changed its README has not failed a security check, so
+    # recording a reason here leaves `success` alone and keeps the dashboard's
+    # success rate about scans that ran. Absent (`None`) means the scan ran.
+    skip_reason: str | None = Field(default=None, description="Why the scan was skipped")
 
     @property
     def success(self) -> bool:
-        """Check if scan completed successfully."""
+        """Check if scan completed successfully.
+
+        A skipped scan counts as successful: nothing was checked, so nothing
+        failed. `skip_reason` says why there was nothing to do.
+        """
         return self.completed_at is not None and len(self.errors) == 0
+
+    @property
+    def was_skipped(self) -> bool:
+        """Whether the scan was skipped rather than run."""
+        return self.skip_reason is not None
 
 
 class FindingMetrics(BaseModel):

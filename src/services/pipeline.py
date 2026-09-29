@@ -108,6 +108,7 @@ class PipelineRunner:
             jira_labels=s.jira_label_list,
             jira_component=s.jira_component,
             scanner_config=scanner_config or ScannerConfig.from_settings(s),
+            fixer_branch_prefix=s.fixer_branch_prefix,
         )
 
     def run_commit(

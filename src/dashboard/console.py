@@ -64,7 +64,7 @@ def _jira_client() -> Any:
     )
 
 
-def _github_client() -> Any:
+def github_client() -> Any:
     """Return a GitHub App client, or None when the App is not configured."""
     from config.settings import get_settings
     from src.integrations.github_client import GitHubClient
@@ -154,7 +154,7 @@ def _github_session(work: Any) -> Any:
     """Run `work` against a GitHub App client, or None when unconfigured."""
     if not _github_configured():
         return None
-    return _session(_github_client(), work)
+    return _session(github_client(), work)
 
 
 def format_time(value: Any) -> str:
@@ -380,7 +380,10 @@ def _render_jira_projects() -> None:
             with st.expander(f"`{project['key']}` — {project['name']}", expanded=bool(bound)):
                 cols = st.columns([1, 1, 2])
                 cols[0].markdown(f"**类型**  \n{project['type'] or '—'}")
-                cols[1].markdown(f"**工单数**  \n{len(bound)} 个仓库绑定")
+                # The number is how many repositories file under this project,
+                # not how many issues it holds — the previous label said 工单数
+                # ("ticket count") over a count of repositories.
+                cols[1].markdown(f"**绑定仓库数**  \n{len(bound)} 个")
                 if bound:
                     cols[2].markdown("**绑定仓库**  \n" + "  \n".join(f"`{n}`" for n in bound))
                 else:
@@ -415,7 +418,12 @@ def _render_jira_projects() -> None:
                 if created:
                     st.success(f"已创建项目 `{created['key']}`。")
                     st.markdown(f"[在 Jira 中打开]({created['url']})")
-                    _jira_client.clear()
+                    # No cache is cleared here: _jira_client is a plain factory
+                    # with no @st.cache_resource, so the .clear() that used to
+                    # sit on this line raised AttributeError — right after the
+                    # project had been created successfully. The project list is
+                    # fetched fresh on every render anyway, so there is nothing
+                    # stale to drop.
                 else:
                     st.warning("创建失败。Key 可能已被占用，或当前账号没有创建项目的权限。")
 
@@ -647,7 +655,7 @@ def _render_actions() -> None:
         scanner = RepoScanner(
             workspace=Path("./repos"),
             suppression_db=Path(settings.suppression_db_path),
-            github_client=_github_client(),
+            github_client=github_client(),
             scanner_config=scanner_config,
         )
 

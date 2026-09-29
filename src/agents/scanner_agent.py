@@ -124,6 +124,7 @@ class ScannerAgent:
         severity_threshold: Severity | None = None,
         tool_paths: dict[str, str] | None = None,
         semgrep_rulesets: list[str] | None = None,
+        apply_suppressions: bool = True,
     ) -> None:
         """Initialize the scanner agent.
 
@@ -137,9 +138,16 @@ class ScannerAgent:
             tool_paths: Executable per scanner, e.g. {"sast": "/usr/bin/semgrep"}.
                 Use this when a tool is not on PATH.
             semgrep_rulesets: Semgrep rulesets to run.
+            apply_suppressions: Drop findings covered by a suppression rule.
+                On by default, because a rule that does not take effect is worse
+                than none — the caller believes the vulnerability is accepted
+                while it keeps being reported. Set it False only where the
+                caller filters explicitly and needs both the raw and the kept
+                findings, as the orchestrator does for its graph node.
         """
         self.repo_path = repo_path
         self.suppression_store = suppression_store
+        self.apply_suppressions = apply_suppressions
         self.diff_analyzer = DiffAnalyzer(repo_path)
 
         # Initialize scanners
@@ -279,6 +287,17 @@ class ScannerAgent:
                     scanner=scanner.name(),
                     error=str(e),
                 )
+
+        if self.apply_suppressions and all_findings:
+            kept = self.suppression_store.filter_findings(all_findings)
+            if len(kept) != len(all_findings):
+                logger.info(
+                    "Dropped suppressed findings",
+                    commit=commit_hash[:7],
+                    suppressed=len(all_findings) - len(kept),
+                    remaining=len(kept),
+                )
+            all_findings = kept
 
         logger.info(
             "Scan completed",

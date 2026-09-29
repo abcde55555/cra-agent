@@ -66,9 +66,17 @@ class MetricsStore:
                     severity_low INTEGER DEFAULT 0,
                     severity_info INTEGER DEFAULT 0,
                     scanners_used TEXT,
-                    errors TEXT
+                    errors TEXT,
+                    skip_reason TEXT
                 )
             """)
+
+            # Add columns introduced after a database was first created. CREATE
+            # TABLE IF NOT EXISTS leaves an existing table alone, so a new column
+            # would otherwise be missing on every database already on disk.
+            existing = {row[1] for row in conn.execute("PRAGMA table_info(scans)")}
+            if "skip_reason" not in existing:
+                conn.execute("ALTER TABLE scans ADD COLUMN skip_reason TEXT")
 
             # Findings table
             conn.execute("""
@@ -148,8 +156,8 @@ class MetricsStore:
                 (scan_id, commit_hash, branch, started_at, completed_at, duration_seconds,
                  files_scanned, findings_count, suppressed_count,
                  severity_critical, severity_high, severity_medium, severity_low, severity_info,
-                 scanners_used, errors)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 scanners_used, errors, skip_reason)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
                 (
                     metrics.scan_id,
@@ -168,6 +176,7 @@ class MetricsStore:
                     metrics.severity_distribution.info,
                     json.dumps(metrics.scanners_used),
                     json.dumps(metrics.errors),
+                    metrics.skip_reason,
                 ),
             )
             conn.commit()
@@ -204,35 +213,50 @@ class MetricsStore:
         params.append(limit)
 
         with sqlite3.connect(self.db_path) as conn:
-            cursor = conn.execute(query, params)
-            rows = cursor.fetchall()
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(query, params).fetchall()
 
-        scans = []
-        for row in rows:
-            scans.append(
-                ScanMetrics(
-                    scan_id=row[0],
-                    commit_hash=row[1],
-                    branch=row[2],
-                    started_at=datetime.fromisoformat(row[3]),
-                    completed_at=datetime.fromisoformat(row[4]) if row[4] else None,
-                    duration_seconds=row[5],
-                    files_scanned=row[6],
-                    findings_count=row[7],
-                    suppressed_count=row[8],
-                    severity_distribution=SeverityDistribution(
-                        critical=row[9],
-                        high=row[10],
-                        medium=row[11],
-                        low=row[12],
-                        info=row[13],
-                    ),
-                    scanners_used=json.loads(row[14]) if row[14] else [],
-                    errors=json.loads(row[15]) if row[15] else [],
-                )
-            )
+        return [self._row_to_scan(row) for row in rows]
 
-        return scans
+    @staticmethod
+    def _row_to_scan(row: sqlite3.Row) -> ScanMetrics:
+        """Build a ScanMetrics from a database row.
+
+        Reads by column name rather than position, so adding a column cannot
+        silently shift every field.
+
+        Args:
+            row: A row from the scans table.
+
+        Returns:
+            The scan metrics.
+        """
+
+        def json_list(name: str) -> list[str]:
+            value = row[name]
+            return json.loads(value) if value else []
+
+        return ScanMetrics(
+            scan_id=row["scan_id"],
+            commit_hash=row["commit_hash"],
+            branch=row["branch"],
+            started_at=datetime.fromisoformat(row["started_at"]),
+            completed_at=datetime.fromisoformat(row["completed_at"]) if row["completed_at"] else None,
+            duration_seconds=row["duration_seconds"],
+            files_scanned=row["files_scanned"],
+            findings_count=row["findings_count"],
+            suppressed_count=row["suppressed_count"],
+            severity_distribution=SeverityDistribution(
+                critical=row["severity_critical"],
+                high=row["severity_high"],
+                medium=row["severity_medium"],
+                low=row["severity_low"],
+                info=row["severity_info"],
+            ),
+            scanners_used=json_list("scanners_used"),
+            errors=json_list("errors"),
+            skip_reason=row["skip_reason"],
+        )
 
     # -------------------------------------------------------------------------
     # Finding Metrics

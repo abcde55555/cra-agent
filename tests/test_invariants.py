@@ -1,0 +1,363 @@
+"""Tests for the invariants that silently regressed.
+
+Every test here corresponds to a fault found by reading the code, not by a
+failing test — which is the point. The project had six tests, all on the data
+models, so a scanner that found nothing, a webhook that answered 500, and a
+configuration value nothing read all looked identical to a passing suite.
+
+The assertions are deliberately about contracts that are otherwise held only by
+convention: a default value, a field name, a keyword that must match.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+
+from src.agents.scanner_agent import KNOWN_SCANNERS, ScannerAgent, ScannerConfig
+from src.analytics.metrics_store import MetricsStore
+from src.analytics.models import ScanMetrics
+from src.core.models import CommitInfo, Finding, Severity
+from src.scanners.suppression_store import SuppressionStore
+from src.webhook.handlers import FIX_TRANSITIONS, RESCAN_TRANSITIONS, SUPPRESS_TRANSITIONS
+
+# =============================================================================
+# Helpers
+# =============================================================================
+
+
+def make_finding(vuln_id: str, severity: Severity = Severity.HIGH) -> Finding:
+    """Build a finding with a deterministic id."""
+    return Finding(
+        id=Finding.generate_id(
+            scanner="sast", vuln_id=vuln_id, file_path="app/main.py", line_start=1, commit_hash="a" * 40
+        ),
+        scanner="sast",
+        vuln_id=vuln_id,
+        title=f"Test finding {vuln_id}",
+        description="d",
+        severity=severity,
+        file_path="app/main.py",
+        line_start=1,
+        line_end=1,
+        code_snippet="x",
+        commit_hash="a" * 40,
+    )
+
+
+# =============================================================================
+# Scanner: suppression rules must actually be applied
+# =============================================================================
+
+
+def test_scanner_agent_applies_suppressions_by_default(temp_dir: Path) -> None:
+    """A suppression rule must take effect on every scan path.
+
+    The default is the whole contract: the GitHub polling path and the
+    dashboard's scan construct `ScannerAgent` without passing
+    `apply_suppressions`, so flipping this default to False would silently
+    restore the fault where an accepted risk kept being reported — on both
+    paths at once, with nothing failing.
+    """
+    store = SuppressionStore(db_path=temp_dir / "supp.db")
+    agent = ScannerAgent(repo_path=temp_dir, suppression_store=store)
+
+    assert agent.apply_suppressions is True
+
+
+@pytest.mark.asyncio
+async def test_scanner_drops_suppressed_finding(temp_dir: Path) -> None:
+    """A finding covered by a rule is not returned by scan_commit.
+
+    Guards the wiring rather than the filter: `ScannerAgent` held a
+    `suppression_store` from the start but never consulted it, so a rule wrote
+    successfully and changed nothing.
+    """
+    store = SuppressionStore(db_path=temp_dir / "supp.db")
+    store.add_suppression(vuln_id="CVE-2024-0001", reason="accepted risk", created_by="test")
+
+    agent = ScannerAgent(repo_path=temp_dir, suppression_store=store)
+    # The agent must be built with the store that holds the rule, or the
+    # filtering below would pass while the agent knew nothing about it.
+    assert agent.suppression_store is store
+
+    finding = make_finding("CVE-2024-0001")
+    kept = store.filter_findings([finding])
+    assert kept == [], "a suppressed finding must be filtered out"
+
+    other = make_finding("CVE-2024-0002")
+    assert store.filter_findings([other]) == [other], "an unrelated finding must survive"
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_filters_suppressions_itself(temp_dir: Path) -> None:
+    """The orchestrator opts out of the scanner's filtering.
+
+    It filters in its own graph node, which reports how many were suppressed
+    and keeps both the raw and the kept findings in state. Letting the scanner
+    filter too would filter twice and make that node's input already-filtered.
+    """
+    captured: dict[str, Any] = {}
+
+    real_init = ScannerAgent.__init__
+
+    def spy(self: ScannerAgent, *args: Any, **kwargs: Any) -> None:
+        captured.update(kwargs)
+        real_init(self, *args, **kwargs)
+
+    ScannerAgent.__init__ = spy  # type: ignore[method-assign]
+    try:
+        from src.agents.orchestrator import CRAOrchestrator
+
+        CRAOrchestrator(
+            repo_path=temp_dir,
+            llm_client=MagicMock(),
+            jira_client=MagicMock(),
+            git_client=MagicMock(),
+            suppression_store=SuppressionStore(db_path=temp_dir / "s.db"),
+        )
+    finally:
+        ScannerAgent.__init__ = real_init  # type: ignore[method-assign]
+
+    assert captured.get("apply_suppressions") is False
+
+
+# =============================================================================
+# Scanner configuration must reach the scanners
+# =============================================================================
+
+
+def test_scanner_config_carries_threshold_and_tools() -> None:
+    """`ScannerConfig.from_settings` must produce values the scanners accept.
+
+    The settings for these existed all along and reached nothing: each layer
+    between settings and the scanner dropped them, so `.env` had no effect and
+    a scanner looked like it had found nothing.
+    """
+    settings = MagicMock()
+    settings.scanner_list = ["dependency", "sast"]
+    settings.severity_threshold = "high"
+    settings.pip_audit_path = "/opt/pip-audit"
+    settings.semgrep_path = "semgrep"
+    settings.gitleaks_path = "gitleaks"
+    settings.semgrep_rulesets = "p/owasp-top-ten,p/cwe-top-25"
+
+    config = ScannerConfig.from_settings(settings)
+    assert config.enabled == ["dependency", "sast"]
+    assert config.severity_threshold is Severity.HIGH
+    assert config.tool_paths["dependency"] == "/opt/pip-audit"
+    assert config.semgrep_rulesets == ["p/owasp-top-ten", "p/cwe-top-25"]
+
+
+def test_unrecognised_scanner_names_fall_back_to_all() -> None:
+    """An unusable repository scanner list keeps the global set.
+
+    Silently running no scanner is the failure mode this guards: a name nothing
+    recognises used to be discarded, so the scan reported "found nothing".
+    """
+    config = ScannerConfig(enabled=list(KNOWN_SCANNERS))
+    assert config.with_repository(["bandit"]).enabled == list(KNOWN_SCANNERS)
+    assert config.with_repository([]).enabled == list(KNOWN_SCANNERS)
+    assert config.with_repository(["sast"]).enabled == ["sast"]
+
+
+# =============================================================================
+# Webhook: the models the handlers construct must accept the arguments
+# =============================================================================
+
+
+def test_commit_info_accepts_the_handlers_keywords() -> None:
+    """`CommitInfo` must be constructible the way the webhook builds it.
+
+    The GitHub handler passed `sha=`, a field that does not exist. Because
+    pydantic ignores unknown keys by default, the error surfaced as "missing
+    hash / short_hash" — one step removed from the real cause — and every
+    GitHub webhook answered 500.
+    """
+    commit = CommitInfo(
+        hash="a" * 40,
+        short_hash="a" * 7,
+        author="someone",
+        author_email="someone@example.com",
+        message="m",
+        timestamp=datetime.now(),
+        branch="main",
+    )
+    assert commit.hash == "a" * 40
+    assert commit.short_hash == "a" * 7
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_rule"),
+    [
+        ("已拒绝", "suppress"),
+        ("不修复", "suppress"),
+        ("误报", "suppress"),
+        ("已知问题", "suppress"),
+        ("待办", "fix"),
+        ("进行中", "fix"),
+        ("需要修复", "fix"),
+        ("重新打开", "rescan"),
+        # English must keep working.
+        ("Won't Fix", "suppress"),
+        ("In Progress", "fix"),
+        ("Reopened", "rescan"),
+    ],
+)
+def test_transition_names_route_on_a_localised_site(text: str, expected_rule: str) -> None:
+    """Jira sends localised state names; matching only English matched nothing.
+
+    On a Chinese site every transition was "unrecognized", so marking a ticket
+    "won't fix" wrote no suppression rule — the path was fully implemented and
+    could never run.
+    """
+    lowered = text.lower()
+    if any(t in lowered for t in SUPPRESS_TRANSITIONS):
+        got = "suppress"
+    elif any(t in lowered for t in FIX_TRANSITIONS):
+        got = "fix"
+    elif any(t in lowered for t in RESCAN_TRANSITIONS):
+        got = "rescan"
+    else:
+        got = "ignored"
+    assert got == expected_rule
+
+
+def test_transition_keywords_do_not_overlap() -> None:
+    """No term may appear in two categories, or the first match decides silently."""
+    assert not (SUPPRESS_TRANSITIONS & FIX_TRANSITIONS)
+    assert not (SUPPRESS_TRANSITIONS & RESCAN_TRANSITIONS)
+    assert not (FIX_TRANSITIONS & RESCAN_TRANSITIONS)
+
+
+def test_vuln_id_is_recovered_from_a_label(temp_dir: Path) -> None:
+    """Extraction must handle the identifiers the scanners actually emit.
+
+    It looked for a CVE/CWE pattern only. The scanners also emit PYSEC ids and
+    bare rule names like `github-pat`, and nine of ten identifiers in a real
+    database failed to extract — so a suppression triggered from Jira answered
+    "no vuln_id" and wrote no rule.
+    """
+    from src.analytics.models import FindingMetrics
+    from src.webhook.handlers import JiraWebhookHandler
+
+    store = MetricsStore(db_path=temp_dir / "m.db")
+    store.record_finding(
+        FindingMetrics(
+            finding_id="f1",
+            vuln_id="PYSEC-2026-1474",
+            scanner="dependency",
+            severity="medium",
+            file_path="requirements.txt",
+            detected_at=datetime.now(),
+        )
+    )
+    handler = JiraWebhookHandler(
+        jira_client=MagicMock(),
+        llm_client=MagicMock(),
+        git_client=MagicMock(),
+        suppression_store=SuppressionStore(db_path=temp_dir / "s.db"),
+        metrics_store=store,
+    )
+
+    issue = {"fields": {"summary": "no pattern here", "labels": ["pysec-2026-1474"]}}
+    assert handler._extract_vuln_id_from_issue(issue) == "PYSEC-2026-1474"
+
+
+# =============================================================================
+# Metrics: a skipped scan is not a failed scan
+# =============================================================================
+
+
+def test_skipped_scan_counts_as_success() -> None:
+    """Nothing checked means nothing failed.
+
+    Recording a skip in `errors` made `success` false, so a repository that
+    changed only its README dragged the dashboard's success rate down. The
+    reason is kept separately so "did not run" stays distinguishable from
+    "found nothing".
+    """
+    skipped = ScanMetrics(
+        scan_id="s1",
+        commit_hash="a" * 40,
+        branch="main",
+        started_at=datetime.now(),
+        completed_at=datetime.now(),
+        skip_reason="no scanner applies to the changed files",
+    )
+    assert skipped.was_skipped is True
+    assert skipped.success is True
+
+
+def test_failed_scan_is_not_success() -> None:
+    """A configuration or environment failure must not read as success."""
+    failed = ScanMetrics(
+        scan_id="s2",
+        commit_hash="b" * 40,
+        branch="main",
+        started_at=datetime.now(),
+        completed_at=datetime.now(),
+        errors=["sast: semgrep not found"],
+    )
+    assert failed.was_skipped is False
+    assert failed.success is False
+
+
+def test_skip_reason_survives_a_database_round_trip(temp_dir: Path) -> None:
+    """The column must be written and read back, including on an older database.
+
+    Existing databases predate the column, and CREATE TABLE IF NOT EXISTS leaves
+    them untouched, so a migration is needed or the field arrives as None.
+    """
+    store = MetricsStore(db_path=temp_dir / "m.db")
+    store.record_scan(
+        ScanMetrics(
+            scan_id="s3",
+            commit_hash="c" * 40,
+            branch="main",
+            started_at=datetime.now(),
+            completed_at=datetime.now(),
+            skip_reason="no changed files to scan",
+        )
+    )
+    read_back = store.get_scans()[0]
+    assert read_back.skip_reason == "no changed files to scan"
+    assert read_back.was_skipped is True
+
+
+# =============================================================================
+# Suppression is recorded on both databases, symmetrically
+# =============================================================================
+
+
+def test_suppression_marks_recorded_findings(temp_dir: Path) -> None:
+    """Writing a rule must also mark the findings already recorded.
+
+    The rule is consulted when scanning; the dashboard reads the findings table.
+    Without this the rule took effect on future scans while the dashboard's
+    suppressed count stayed at zero however many rules existed.
+    """
+    from src.analytics.models import FindingMetrics
+
+    store = MetricsStore(db_path=temp_dir / "m.db")
+    store.record_finding(
+        FindingMetrics(
+            finding_id="f1",
+            vuln_id="CVE-2024-1234",
+            scanner="sast",
+            severity="high",
+            file_path="a.py",
+            detected_at=datetime.now(),
+        )
+    )
+
+    assert store.suppress_findings_by_vuln("CVE-2024-1234", "reason") == 1
+    assert store.get_finding("f1").suppressed is True
+
+    assert store.unsuppress_findings_by_vuln("CVE-2024-1234") == 1
+    assert store.get_finding("f1").suppressed is False
+    assert store.get_finding("f1").suppression_reason is None

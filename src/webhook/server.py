@@ -260,9 +260,21 @@ def create_app(
 
     @app.post("/trigger/scan")
     async def trigger_scan(request: Request) -> JSONResponse:
-        """Manually trigger a scan for a specific commit.
+        """Reject a manual scan request, pointing at where scans can be started.
 
-        Request body:
+        This endpoint does not scan and has no scan to hand off to. It used to
+        answer "202 accepted" with a "Manual scan triggered" log line while
+        doing nothing at all — a 202 tells the caller the work was queued, so
+        every caller was told a lie and no scan ever ran.
+
+        It cannot simply be implemented here: running a scan needs a scan
+        callback (the scanner service passes one to `create_app` via
+        `scan_callback`, main.py:317) and this server's own `build_app()` wires
+        none up, and the request body names a commit but no repository to
+        scan. Reporting the gap honestly is the smaller and safer change;
+        answering 501 says "this is not implemented" instead of pretending.
+
+        Request body (still validated, so callers get a precise error):
         {
             "commit_hash": "abc123...",
             "branch": "main"
@@ -276,12 +288,22 @@ def create_app(
             if not commit_hash:
                 raise HTTPException(status_code=400, detail="commit_hash required")
 
-            logger.info("Manual scan triggered", commit=commit_hash[:7], branch=branch)
+            logger.warning(
+                "Manual scan requested but not implemented",
+                commit=commit_hash[:7],
+                branch=branch,
+            )
 
-            # TODO: Trigger scan workflow
             return JSONResponse(
-                status_code=202,
-                content={"status": "accepted", "commit": commit_hash[:7]},
+                status_code=501,
+                content={
+                    "status": "not_implemented",
+                    "commit": commit_hash[:7],
+                    "detail": (
+                        "POST /trigger/scan does not run a scan. Start one from the "
+                        "dashboard's 控制台 → 操作 section, or run `python -m src.main`."
+                    ),
+                },
             )
 
         except HTTPException:

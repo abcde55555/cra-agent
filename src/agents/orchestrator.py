@@ -117,6 +117,7 @@ class CRAOrchestrator:
         jira_labels: list[str] | None = None,
         jira_component: str = "Security",
         scanner_config: ScannerConfig | None = None,
+        fixer_branch_prefix: str = "cra-agent/fix-",
     ) -> None:
         """Initialize the orchestrator.
 
@@ -138,6 +139,9 @@ class CRAOrchestrator:
             scanner_config: Which scanners run and how they are configured.
                 Defaults are used when omitted, which is what the settings
                 fall back to as well.
+            fixer_branch_prefix: Prefix for branches the fixer creates. Comes
+                from settings; FixerAgent has its own default that used to win
+                silently because nothing passed this through.
         """
         self.repo_path = repo_path
         self.llm_client = llm_client
@@ -154,6 +158,11 @@ class CRAOrchestrator:
             severity_threshold=scanner_config.severity_threshold if scanner_config else None,
             tool_paths=scanner_config.tool_paths if scanner_config else None,
             semgrep_rulesets=scanner_config.semgrep_rulesets if scanner_config else None,
+            # Filtering happens in the filter_suppressed node below, which
+            # reports the suppressed count and keeps both sets in state. Letting
+            # the scanner drop them too would filter twice and make that node's
+            # "raw" input already-filtered.
+            apply_suppressions=False,
         )
         self.triage_agent = TriageAgent(llm_client=llm_client)
         self.jira_agent = JiraAgent(
@@ -167,6 +176,7 @@ class CRAOrchestrator:
             repo_path=repo_path,
             llm_client=llm_client,
             git_client=git_client,
+            branch_prefix=fixer_branch_prefix,
         )
 
         # Build the state graph
