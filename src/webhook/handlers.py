@@ -22,29 +22,62 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
-# Transition names that trigger suppression
+# Transition names that trigger suppression.
+#
+# Jira localises workflow state names, so a site running in Chinese sends
+# 已完成 / 已拒绝 rather than "Done" / "Rejected" and an English-only list
+# matches nothing — the webhook fired, nothing happened, and the log said
+# "unrecognized transition". Each entry is checked as a substring of the
+# transition name, so both spellings are listed. Matching is lowercase, which
+# only affects the Latin entries.
 SUPPRESS_TRANSITIONS = {
+    # English
     "won't fix",
+    "wont fix",
     "ignore",
     "known issue",
     "duplicate",
     "rejected",
     "false positive",
     "accepted risk",
+    # 中文（Jira 中文站点的常见状态名）
+    "不修复",
+    "不予修复",
+    "忽略",
+    "已知问题",
+    "重复",
+    "已拒绝",
+    "拒绝",
+    "误报",
+    "已接受风险",
+    "接受风险",
+    "不会修复",
 }
 
 # Transition names that trigger fix workflow
 FIX_TRANSITIONS = {
+    # English
     "fix required",
     "to do",
     "in progress",
     "start fix",
+    # 中文
+    "需要修复",
+    "待办",
+    "进行中",
+    "开始修复",
+    "处理中",
 }
 
 # Transition names that trigger re-scan
 RESCAN_TRANSITIONS = {
+    # English
     "reopened",
     "reopen",
+    # 中文
+    "重新打开",
+    "重开",
+    "已重新打开",
 }
 
 
