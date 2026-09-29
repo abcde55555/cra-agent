@@ -20,6 +20,11 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
+# Label prefix tying a ticket to the finding it was filed for. Shared with the
+# webhook handler, which reads it back to find the vulnerability a ticket
+# covers.
+FINDING_LABEL_PREFIX = "cra-finding-"
+
 
 class JiraAgent:
     """Creates and manages Jira tickets for vulnerability findings.
@@ -317,7 +322,7 @@ class JiraAgent:
         Returns:
             A label Jira accepts (no whitespace).
         """
-        return f"cra-finding-{finding_id[:12]}"
+        return f"{FINDING_LABEL_PREFIX}{finding_id[:12]}"
 
     async def _find_existing_ticket(self, finding: TriagedFinding) -> dict[str, Any] | None:
         """Look for a ticket already filed for this finding.

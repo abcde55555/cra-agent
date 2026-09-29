@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from src.agents.jira_agent import FINDING_LABEL_PREFIX
 from src.core.models import JiraWebhookEvent
 from src.utils.logger import get_logger
 
@@ -133,7 +134,7 @@ class JiraWebhookHandler:
 
         logger.info(
             "Processing webhook event",
-            event=event.webhook_event,
+            webhook_event=event.webhook_event,
             issue_key=event.issue_key,
             transition=event.transition_name,
         )
@@ -146,7 +147,7 @@ class JiraWebhookHandler:
         elif event.webhook_event == "jira:issue_created":
             return await self._handle_issue_created(event)
         else:
-            logger.debug("Ignoring webhook event", event=event.webhook_event)
+            logger.debug("Ignoring webhook event", webhook_event=event.webhook_event)
             return {"action": "ignored", "reason": "unsupported event type"}
 
     def _parse_event(self, payload: dict[str, Any]) -> JiraWebhookEvent:
@@ -437,44 +438,55 @@ class JiraWebhookHandler:
         return {"action": "logged", "issue_key": event.issue_key}
 
     def _extract_vuln_id_from_issue(self, issue: dict[str, Any]) -> str | None:
-        """Extract vulnerability ID from Jira issue.
+        """Extract the vulnerability ID a Jira issue was filed for.
 
-        Looks in:
-        - Issue summary (e.g., "[HIGH] CVE-2024-1234: ...")
-        - Labels
-        - Description
+        The agent labels each ticket with the vulnerability it came from, so
+        the labels are the authoritative source and are matched against the
+        vulnerability IDs actually recorded. Parsing the summary is a fallback
+        for issues created by hand.
+
+        Matching on the labels rather than a pattern in the text matters: only
+        CVE and CWE identifiers follow a recognisable format. The scanner set
+        also produces PYSEC identifiers and bare rule names like `github-pat`,
+        and a pattern looking for "CVE-"/"CWE-" returned nothing for nine of
+        the ten identifiers in a real database — so a ticket marked "won't fix"
+        answered "no vuln_id" and no suppression rule was written.
 
         Args:
             issue: Jira issue data.
 
         Returns:
-            Vulnerability ID or None.
+            Vulnerability ID as the scanners record it, or None.
         """
+        import re
+
         fields = issue.get("fields", {})
+        labels = [str(label) for label in (fields.get("labels") or [])]
 
-        # Check summary
-        summary = fields.get("summary", "")
-        if "CVE-" in summary or "CWE-" in summary:
-            # Extract CVE/CWE pattern
-            import re
-
-            match = re.search(r"(CVE-\d{4}-\d+|CWE-\d+)", summary)
-            if match:
-                return match.group(1)
-
-        # Check labels
-        labels = fields.get("labels", [])
+        # A ticket the agent filed carries a label naming its finding.
         for label in labels:
-            if label.startswith("cve-") or label.startswith("cwe-"):
-                return label.upper()
+            if label.startswith(FINDING_LABEL_PREFIX):
+                finding_id = label[len(FINDING_LABEL_PREFIX) :]
+                if self.metrics_store is not None:
+                    finding = self.metrics_store.get_finding(finding_id)
+                    if finding and finding.vuln_id:
+                        return finding.vuln_id
 
-        # Check description
-        description = fields.get("description", "")
-        if isinstance(description, str):
-            import re
+        # Otherwise match the labels against the identifiers already recorded.
+        # Covers tickets filed before the finding label existed.
+        if self.metrics_store is not None:
+            known = {
+                (f.vuln_id or "").lower(): f.vuln_id for f in self.metrics_store.get_findings(limit=10000) if f.vuln_id
+            }
+            for label in labels:
+                if label.lower() in known:
+                    return known[label.lower()]
 
-            match = re.search(r"(CVE-\d{4}-\d+|CWE-\d+)", description)
-            if match:
-                return match.group(1)
+        # Fall back to the identifier patterns, for a ticket nobody's agent made.
+        for text in (fields.get("summary", ""), fields.get("description", "")):
+            if isinstance(text, str) and text:
+                match = re.search(r"(CVE-\d{4}-\d+|CWE-\d+|PYSEC-\d{4}-\d+|GHSA-[\w-]+)", text)
+                if match:
+                    return match.group(1)
 
         return None
