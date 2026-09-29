@@ -22,6 +22,7 @@ from pathlib import Path
 
 from config.settings import get_settings
 from src.agents.orchestrator import CRAOrchestrator
+from src.agents.scanner_agent import ScannerConfig
 from src.analytics.metrics_store import MetricsStore
 from src.core.diff_analyzer import DiffAnalyzer
 from src.core.git_monitor import GitMonitor
@@ -120,6 +121,7 @@ class CRAAgent:
             jira_issue_type=self.settings.jira_issue_type,
             jira_labels=self.settings.jira_label_list,
             jira_component=self.settings.jira_component,
+            scanner_config=ScannerConfig.from_settings(self.settings),
         )
 
         self._running = False
