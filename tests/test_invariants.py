@@ -921,3 +921,146 @@ def test_enrichment_survives_an_osv_outage() -> None:
     asyncio.run(scanner._apply_published_severities([finding]))
 
     assert finding.severity is Severity.HIGH, "the finding must be untouched"
+
+
+# =============================================================================
+# The pipeline must be reachable from both sync and async callers
+# =============================================================================
+
+
+def _commit_with_a_diff(tmp_path: Path) -> tuple[Path, str]:
+    """Build a small repo whose second commit has a real diff."""
+    import git as gitpy
+
+    repo_path = tmp_path / "pipe-repo"
+    repo_path.mkdir()
+    repo = gitpy.Repo.init(repo_path)
+    repo.git.checkout("-b", "main")
+    (repo_path / "app.py").write_text("print('one')\n")
+    repo.index.add(["app.py"])
+    repo.index.commit("first")
+    (repo_path / "app.py").write_text("print('one')\nprint('two')\n")
+    repo.index.add(["app.py"])
+    return repo_path, repo.index.commit("second").hexsha
+
+
+@pytest.mark.asyncio
+async def test_pipeline_runs_inside_a_running_event_loop(tmp_path: Path) -> None:
+    """`run_commit_async` must not call `asyncio.run`.
+
+    The GitHub polling callback is async, and it is the caller that has to run
+    the pipeline. `asyncio.run` raises when a loop is already running, so a
+    pipeline that could only be entered that way was unreachable from the
+    polling path — which is why polling stopped at scanning.
+    """
+    from src.services.pipeline import PipelineRunner
+
+    repo_path, commit = _commit_with_a_diff(tmp_path)
+    runner = PipelineRunner(MagicMock())
+
+    async def fake_run(commit_info: Any, changed_files: Any) -> dict[str, Any]:
+        return {
+            "raw_findings": [{"id": "f1", "scanner": "sast", "severity": "high"}],
+            "triaged_findings": [{"id": "f1"}],
+            "jira_tickets": [{"key": "CRA-1", "finding_id": "f1"}],
+            "actions": [],
+            "errors": [],
+        }
+
+    orchestrator = MagicMock()
+    orchestrator.run = fake_run
+    runner._build = MagicMock(return_value=orchestrator)  # type: ignore[method-assign]
+
+    # No asyncio.run here: this test is itself inside a running loop, which is
+    # exactly the situation the polling callback is in.
+    outcome = await runner.run_commit_async(repo_path, commit, "main")
+
+    assert outcome.ok, outcome.errors
+    assert outcome.findings == 1
+    assert outcome.triaged == 1
+    assert outcome.tickets == 1
+
+
+def test_synchronous_pipeline_entry_point_still_works(tmp_path: Path) -> None:
+    """The dashboard calls `run_commit` from outside any loop."""
+    from src.services.pipeline import PipelineRunner
+
+    repo_path, commit = _commit_with_a_diff(tmp_path)
+    runner = PipelineRunner(MagicMock())
+
+    async def fake_run(commit_info: Any, changed_files: Any) -> dict[str, Any]:
+        return {"raw_findings": [], "triaged_findings": [], "jira_tickets": [], "actions": [], "errors": []}
+
+    orchestrator = MagicMock()
+    orchestrator.run = fake_run
+    runner._build = MagicMock(return_value=orchestrator)  # type: ignore[method-assign]
+
+    outcome = runner.run_commit(repo_path, commit, "main")
+
+    assert outcome.ok
+    assert outcome.findings == 0
+
+
+def test_a_commit_with_nothing_to_scan_is_reported_as_skipped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An empty diff must be distinguishable from a run that found nothing.
+
+    The polling callback decides the commit status from this: a commit with
+    nothing to check gets no status at all, because GitHub's four states all
+    assert a result. Without the flag, "did not run" and "found nothing" would
+    both look like a clean pass.
+    """
+    from src.core.diff_analyzer import DiffAnalyzer
+    from src.services.pipeline import PipelineRunner
+
+    repo_path, commit = _commit_with_a_diff(tmp_path)
+
+    monkeypatch.setattr(DiffAnalyzer, "analyze_commit", lambda self, h: [])
+    build = MagicMock(side_effect=AssertionError("the orchestrator must not be built for a skipped commit"))
+
+    runner = PipelineRunner(MagicMock())
+    runner._build = build  # type: ignore[method-assign]
+
+    outcome = runner.run_commit(repo_path, commit, "main")
+
+    assert outcome.was_skipped is True
+    assert outcome.skip_reason == "no changed files"
+    assert outcome.errors == []
+    build.assert_not_called()
+
+
+def test_a_failed_fix_is_not_counted_as_an_opened_pull_request(tmp_path: Path) -> None:
+    """A fix whose push failed must not read as a completed pull request.
+
+    `fixes` was `len(state["actions"])`, so a run where every push failed
+    reported as many fixes as there were attempts — the CLI printed "已修复/PR 1"
+    for a run whose own log said it had opened no pull request. The metrics
+    store already distinguishes them; this makes the summary agree.
+    """
+    from src.core.models import ActionType
+    from src.services.pipeline import PipelineRunner
+
+    repo_path, commit = _commit_with_a_diff(tmp_path)
+    runner = PipelineRunner(MagicMock())
+
+    async def fake_run(commit_info: Any, changed_files: Any) -> dict[str, Any]:
+        return {
+            "raw_findings": [],
+            "triaged_findings": [],
+            "jira_tickets": [],
+            "actions": [
+                {"action_type": ActionType.FIX.value, "success": True, "details": {"finding_id": "a"}},
+                {"action_type": ActionType.FIX.value, "success": False, "details": {"finding_id": "b"}},
+                {"action_type": "other", "success": True, "details": {}},
+            ],
+            "errors": [],
+        }
+
+    orchestrator = MagicMock()
+    orchestrator.run = fake_run
+    runner._build = MagicMock(return_value=orchestrator)  # type: ignore[method-assign]
+
+    outcome = runner.run_commit(repo_path, commit, "main")
+
+    assert outcome.fixes == 1, "only the successful fix counts"
+    assert outcome.fixes_failed == 1
+    assert outcome.ok

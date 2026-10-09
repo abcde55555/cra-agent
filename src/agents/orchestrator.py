@@ -496,6 +496,7 @@ class CRAOrchestrator:
                 recorded_tickets += 1
 
             recorded_fixes = 0
+            failed_fixes = 0
             for action in actions:
                 if action.get("action_type") != ActionType.FIX.value:
                     continue
@@ -504,13 +505,21 @@ class CRAOrchestrator:
                 if not finding_id:
                     continue
                 when = _parse_timestamp(action.get("timestamp")) or now
+                succeeded = bool(action.get("success"))
                 self.metrics_store.update_finding_fix(
                     finding_id=finding_id,
                     fix_started_at=when,
-                    fix_completed_at=when if action.get("success") else None,
+                    fix_completed_at=when if succeeded else None,
                     pr_url=details.get("pr_url"),
                 )
-                recorded_fixes += 1
+                # Counted apart because they mean different things. A fix whose
+                # push failed leaves `fix_completed_at` NULL in the database,
+                # so a single "fixes" figure that included it disagreed with the
+                # rows it had just written.
+                if succeeded:
+                    recorded_fixes += 1
+                else:
+                    failed_fixes += 1
 
             logger.info(
                 "Recorded run in metrics store",
@@ -519,6 +528,7 @@ class CRAOrchestrator:
                 suppressed=len(suppressed_ids),
                 tickets=recorded_tickets,
                 fixes=recorded_fixes,
+                fixes_failed=failed_fixes,
             )
 
         except Exception as e:

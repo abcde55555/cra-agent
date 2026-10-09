@@ -21,6 +21,7 @@ from src.agents.scanner_agent import ScannerConfig
 from src.analytics.metrics_store import MetricsStore
 from src.core.diff_analyzer import DiffAnalyzer
 from src.core.git_monitor import GitMonitor
+from src.core.models import ActionType
 from src.integrations.git_client import GitClient
 from src.integrations.jira_client import JiraClient
 from src.integrations.llm_client import LLMClient
@@ -41,12 +42,26 @@ class PipelineOutcome:
     tickets: int = 0
     tickets_failed: int = 0
     fixes: int = 0
+    # Fixes that produced a pull request. A fix can be written and committed and
+    # still fail to open one — a push that does not go through, typically — so
+    # the two are counted apart rather than reported as one number that reads
+    # more successful than the run was.
+    fixes_failed: int = 0
+    # Set when the commit was read but had nothing for the scanners to look at,
+    # which is not the same as a run that found nothing. The GitHub polling
+    # callback reads this to decide whether to report a result at all.
+    skip_reason: str = ""
     errors: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
         """Whether the run completed without error."""
         return not self.errors
+
+    @property
+    def was_skipped(self) -> bool:
+        """Whether nothing was checked."""
+        return bool(self.skip_reason)
 
 
 class PipelineRunner:
@@ -118,6 +133,33 @@ class PipelineRunner:
         branch: str = "",
         scanner_config: ScannerConfig | None = None,
     ) -> PipelineOutcome:
+        """Run the workflow against one commit, from synchronous code.
+
+        A convenience wrapper over `run_commit_async` for callers that are not
+        already inside an event loop — the dashboard, mainly. Async callers must
+        use that one directly: `asyncio.run` raises when a loop is already
+        running, which is what the GitHub polling callback would have hit.
+
+        Args:
+            repo_path: Path to the local clone.
+            commit_hash: Commit to process.
+            branch: Branch name to record; detected when empty.
+            scanner_config: Scanner configuration for this repository.
+
+        Returns:
+            The run's outcome, with errors set when it could not complete.
+        """
+        import asyncio
+
+        return asyncio.run(self.run_commit_async(repo_path, commit_hash, branch, scanner_config))
+
+    async def run_commit_async(
+        self,
+        repo_path: Path,
+        commit_hash: str,
+        branch: str = "",
+        scanner_config: ScannerConfig | None = None,
+    ) -> PipelineOutcome:
         """Run the workflow against one commit of a local repository.
 
         Args:
@@ -154,6 +196,7 @@ class PipelineRunner:
 
         if not changes:
             logger.info("Commit has no changed files", commit=commit_hash[:7])
+            outcome.skip_reason = "no changed files"
             return outcome
 
         commit_info = {
@@ -169,13 +212,9 @@ class PipelineRunner:
 
         try:
             orchestrator = self._build(repo_path, scanner_config)
-            import asyncio
-
-            state = asyncio.run(
-                orchestrator.run(
-                    commit_info=commit_info,
-                    changed_files=[c.model_dump() for c in changes],
-                )
+            state = await orchestrator.run(
+                commit_info=commit_info,
+                changed_files=[c.model_dump() for c in changes],
             )
         except Exception as e:
             outcome.errors.append(f"pipeline failed: {type(e).__name__}: {e}")
@@ -187,7 +226,14 @@ class PipelineRunner:
         outcome.triaged = len(state.get("triaged_findings", []))
         outcome.tickets = sum(1 for t in tickets if t.get("key") not in ("", "FAILED"))
         outcome.tickets_failed = sum(1 for t in tickets if t.get("key") == "FAILED")
-        outcome.fixes = len(state.get("actions", []))
+        # Only fix actions that succeeded. The previous count was every action
+        # in the list, so a fix whose push failed was reported as a completed
+        # one — visible here as "已修复/PR 1" on a run whose own log said it had
+        # opened no pull request. `update_finding_fix` in the metrics store
+        # already distinguishes the two, and this now agrees with it.
+        fix_actions = [a for a in state.get("actions", []) if a.get("action_type") == ActionType.FIX.value]
+        outcome.fixes = sum(1 for a in fix_actions if a.get("success"))
+        outcome.fixes_failed = sum(1 for a in fix_actions if not a.get("success"))
         outcome.errors = list(state.get("errors", []))
 
         logger.info(

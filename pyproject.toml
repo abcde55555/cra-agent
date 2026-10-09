@@ -101,6 +101,7 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 "tests/**/*" = ["S101", "S105", "S106"]
 "scripts/**/*" = ["T201"]  # CLI scripts print to stdout by design
+"src/main.py" = ["T201"]  # entry point: --once reports to the terminal
 
 [tool.mypy]
 python_version = "3.11"
