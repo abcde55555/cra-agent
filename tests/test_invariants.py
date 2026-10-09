@@ -20,7 +20,13 @@ import pytest
 
 from src.agents.scanner_agent import KNOWN_SCANNERS, ScannerAgent, ScannerConfig
 from src.analytics.metrics_store import MetricsStore
-from src.analytics.models import ScanMetrics
+from src.analytics.models import (
+    ESTIMATE_HOURS_PER_FIX,
+    ESTIMATE_HOURS_PER_TICKET,
+    DashboardSummary,
+    FindingMetrics,
+    ScanMetrics,
+)
 from src.core.models import CommitInfo, Finding, Severity
 from src.scanners.suppression_store import SuppressionStore
 from src.webhook.handlers import FIX_TRANSITIONS, RESCAN_TRANSITIONS, SUPPRESS_TRANSITIONS
@@ -47,6 +53,64 @@ def make_finding(vuln_id: str, severity: Severity = Severity.HIGH) -> Finding:
         code_snippet="x",
         commit_hash="a" * 40,
     )
+
+
+# =============================================================================
+# Derived figures must be named as what they are, and computed as described
+# =============================================================================
+
+
+def test_summary_field_names_claim_only_what_is_measured() -> None:
+    """The summary must not name a count after something it never checks.
+
+    `total_prs_merged` counted findings carrying a PR URL and asserted a merge
+    the database has no way to know about. `time_saved_hours` and
+    `overall_effectiveness` are ratios of the store's own counts, and
+    `roi_percentage` was never assigned by anything at all.
+    """
+    fields = set(DashboardSummary.model_fields)
+    assert "findings_with_pr" in fields
+    assert "estimated_time_saved_hours" in fields
+    assert "estimated_effectiveness" in fields
+    assert "total_prs_merged" not in fields, "the field claimed a merge that is never checked"
+    assert "roi_percentage" not in fields, "the field was never computed"
+
+
+def test_estimated_time_saved_applies_its_coefficients_in_hours(temp_dir: Path) -> None:
+    """The estimate must equal the coefficients it documents.
+
+    The previous expression read `(tickets * 0.25 + fixes * 2) / 60` — the
+    coefficients are already in hours, so the division reported a sixtieth of
+    the figure the numbers describe. Nothing failed; the tile simply showed a
+    number that could not be reconciled with the help text beside it.
+    """
+    store = MetricsStore(db_path=temp_dir / "m.db")
+    for i in range(4):
+        store.record_finding(
+            FindingMetrics(
+                finding_id=f"f{i}",
+                vuln_id=f"CVE-2024-{i}",
+                scanner="sast",
+                severity="high",
+                file_path="a.py",
+                detected_at=datetime.now(),
+            ),
+            scan_id="s1",
+        )
+        store.update_finding_ticket(f"f{i}", f"CRA-{i}", datetime.now())
+    for i in range(2):
+        store.update_finding_fix(
+            f"f{i}",
+            fix_started_at=datetime.now(),
+            fix_completed_at=datetime.now(),
+            pr_url=f"https://github.com/o/r/pull/{i}",
+        )
+
+    summary = store.get_dashboard_summary()
+    expected = 4 * ESTIMATE_HOURS_PER_TICKET + 2 * ESTIMATE_HOURS_PER_FIX
+    assert summary.estimated_time_saved_hours == pytest.approx(expected)
+    assert summary.estimated_effectiveness == pytest.approx((4 / 4 + 2 / 4) / 2)
+    assert summary.findings_with_pr == 2
 
 
 # =============================================================================

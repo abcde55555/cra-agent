@@ -240,19 +240,19 @@ def render_overview() -> None:
         # it holds and nothing verifies them against the outside world.
         st.metric(
             "处置有效率（估算）",
-            f"{summary.overall_effectiveness * 100:.0f}%",
+            f"{summary.estimated_effectiveness * 100:.0f}%",
             border=True,
             help="「已建工单比例」与「已修复比例」两项的平均值，用于粗略反映处置进展，不是实测指标。",
         )
         st.metric(
             "节省工时（估算）",
-            f"{summary.time_saved_hours:.1f}h",
+            f"{summary.estimated_time_saved_hours:.1f}h",
             border=True,
             help="按每个工单 0.25 小时、每次修复 2 小时折算的固定系数估算，不是记录下来的实际工时。",
         )
         st.metric(
             "已提交 PR",
-            summary.total_prs_merged,
+            summary.findings_with_pr,
             border=True,
             # The field counts findings carrying a pr_url, and nothing ever asks
             # GitHub whether the pull request was merged — the merged-PR label

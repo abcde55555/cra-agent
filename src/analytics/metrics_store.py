@@ -1,9 +1,8 @@
-"""Metrics store — SQLite database for tracking agent metrics and effectiveness.
+"""Metrics store — SQLite database for tracking what the agent did.
 
 Stores:
 - Scan metrics (per commit)
 - Finding metrics (lifecycle tracking)
-- Agent performance metrics
 """
 
 from __future__ import annotations
@@ -15,6 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from src.analytics.models import (
+    ESTIMATE_HOURS_PER_FIX,
+    ESTIMATE_HOURS_PER_TICKET,
     DashboardSummary,
     FindingMetrics,
     ScanMetrics,
@@ -613,7 +614,9 @@ class MetricsStore:
             total_findings = conn.execute("SELECT COUNT(*) FROM findings").fetchone()[0]
             total_tickets = conn.execute("SELECT COUNT(*) FROM findings WHERE ticket_key IS NOT NULL").fetchone()[0]
             total_fixes = conn.execute("SELECT COUNT(*) FROM findings WHERE fix_completed_at IS NOT NULL").fetchone()[0]
-            total_prs = conn.execute("SELECT COUNT(*) FROM findings WHERE pr_url IS NOT NULL").fetchone()[0]
+            # Findings with a PR URL recorded, which is not the same as merged
+            # pull requests — see DashboardSummary.findings_with_pr.
+            findings_with_pr = conn.execute("SELECT COUNT(*) FROM findings WHERE pr_url IS NOT NULL").fetchone()[0]
 
             # Recent findings
             recent_findings_rows = conn.execute(
@@ -645,11 +648,12 @@ class MetricsStore:
             """
             ).fetchall()
 
-        # Calculate effectiveness (simplified)
+        # Mean of the ticketed and fixed fractions. A ratio of the store's own
+        # counts, which is why the field it lands in is named `estimated_*`.
         effectiveness = 0.0
         if total_findings > 0:
             triage_rate = total_tickets / total_findings
-            fix_rate = total_fixes / total_findings if total_findings > 0 else 0
+            fix_rate = total_fixes / total_findings
             effectiveness = (triage_rate + fix_rate) / 2
 
         return DashboardSummary(
@@ -667,9 +671,14 @@ class MetricsStore:
             total_findings=total_findings,
             total_tickets=total_tickets,
             total_fixes=total_fixes,
-            total_prs_merged=total_prs,
-            overall_effectiveness=effectiveness,
-            time_saved_hours=(total_tickets * 0.25 + total_fixes * 2) / 60,  # Estimated
+            findings_with_pr=findings_with_pr,
+            estimated_effectiveness=effectiveness,
+            # The coefficients are already in hours, so there is no conversion
+            # here. The previous version divided by 60 as well and so reported
+            # one sixtieth of the estimate its own coefficients describe.
+            estimated_time_saved_hours=(
+                total_tickets * ESTIMATE_HOURS_PER_TICKET + total_fixes * ESTIMATE_HOURS_PER_FIX
+            ),
             recent_findings=[
                 {
                     "id": r[0],
