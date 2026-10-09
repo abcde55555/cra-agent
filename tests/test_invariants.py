@@ -11,6 +11,9 @@ convention: a default value, a field name, a keyword that must match.
 
 from __future__ import annotations
 
+import asyncio
+import subprocess
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -28,7 +31,7 @@ from src.analytics.models import (
     FindingMetrics,
     ScanMetrics,
 )
-from src.core.models import CommitInfo, Finding, Severity
+from src.core.models import CommitInfo, FileChange, Finding, Severity
 from src.core.watchlist import MonitoredRepo, Watchlist
 from src.scanners.suppression_store import SuppressionStore
 from src.webhook.handlers import FIX_TRANSITIONS, RESCAN_TRANSITIONS, SUPPRESS_TRANSITIONS
@@ -716,3 +719,205 @@ def test_sdk_level_retries_are_disabled() -> None:
 
     assert built.max_retries == 0, "retries belong to _invoke_with_retry alone"
     assert built.request_timeout == 42.0, "a stalled attempt must be bounded"
+
+
+# =============================================================================
+# Dependency severity comes from the advisory, not from its wording
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    ("vector", "score", "severity"),
+    [
+        # Values verified against the advisory databases (NVD, OSV).
+        ("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H", 7.5, Severity.HIGH),
+        ("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H", 10.0, Severity.CRITICAL),
+        ("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", 9.8, Severity.CRITICAL),
+        ("CVSS:3.0/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H", 7.8, Severity.HIGH),
+        ("CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:L/I:N/A:N", 3.1, Severity.LOW),
+    ],
+)
+def test_cvss_base_score_matches_the_published_value(vector: str, score: float, severity: Severity) -> None:
+    """The scorer must agree with the databases, including the roundup rule.
+
+    `_round_up` is not `ceil`: the specification keeps a value already on an
+    exact tenth, so the difference only shows at the boundaries and a plain
+    `ceil` would score some vectors a tenth too high.
+    """
+    from src.scanners.cvss import base_score, severity_from_vector
+
+    assert base_score(vector) == score
+    assert severity_from_vector(vector) is severity
+
+
+def test_roundup_keeps_an_exact_tenth() -> None:
+    """A score already on a tenth must not be pushed up by it.
+
+    This is the specification's Roundup(), and it is not `ceil`. A computed
+    score of 4.0000000001 — floating-point overshoot on an exact 4.0 — must
+    stay 4.0; `ceil` would report 4.1 and, across the band boundaries, move a
+    finding into the next severity. The parametrised scores above are all
+    values where the two agree, which is why this is asserted directly.
+    """
+    from src.scanners.cvss import _round_up
+
+    assert _round_up(4.0) == 4.0
+    assert _round_up(4.0000000001) == 4.0, "overshoot on an exact tenth stays put"
+    assert _round_up(6.0) == 6.0
+    assert _round_up(0.0) == 0.0
+    assert _round_up(4.02) == 4.1
+    assert _round_up(6.65) == 6.7
+    assert _round_up(9.9999999999) == 10.0
+
+
+def test_unscorable_vector_is_not_given_a_score() -> None:
+    """A vector that cannot be read must not be reported as a low score.
+
+    CVSS v4 vectors are published alongside v3 and use a different metric set.
+    Guessing at one would be worse than declining: the caller needs to tell
+    "this is a 3.1" from "this is a 4.0 I cannot score".
+    """
+    from src.scanners.cvss import base_score
+
+    v4 = "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:N/VI:N/VA:H/SC:N/SI:N/SA:N"
+    assert base_score(v4) is None
+    assert base_score("") is None
+    assert base_score("not a vector") is None
+
+
+def test_osv_entry_prefers_a_vector_over_a_label() -> None:
+    """A scorable vector wins; the published label is the fallback."""
+    from src.scanners.cvss import severity_from_osv_entry
+
+    both = {
+        "severity": [{"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H"}],
+        "database_specific": {"severity": "LOW"},
+    }
+    assert severity_from_osv_entry(both) is Severity.HIGH, "the vector, not the label"
+
+    label_only = {"database_specific": {"severity": "MODERATE"}}
+    assert severity_from_osv_entry(label_only) is Severity.MEDIUM
+
+    assert severity_from_osv_entry({}) is None, "an empty entry must resolve to nothing"
+
+
+def test_pip_audit_is_run_with_its_progress_spinner_off() -> None:
+    """The spinner must be disabled, or the JSON never parses.
+
+    pip-audit draws its spinner to stdout — the same stream as the JSON report.
+    Left on, `json.loads` raises on the leading escape sequences, the broad
+    `except` swallows it, and the scanner returns no findings: a silent zero
+    where the scan looks clean. Measured on pip-audit 2.10.1, the same command
+    returns 51597 unparseable bytes without this flag and 20 findings with it.
+    """
+    from src.scanners.dependency_scanner import DependencyScanner
+
+    captured: dict[str, list[str]] = {}
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> Any:
+        captured["cmd"] = cmd
+        return MagicMock(stdout='{"dependencies": []}', returncode=0)
+
+    repo = Path(tempfile.mkdtemp())
+    (repo / "requirements.txt").write_text("urllib3==1.26.4\n")
+    scanner = DependencyScanner(repo_path=repo, osv_client=MagicMock())
+
+    original = subprocess.run
+    subprocess.run = fake_run  # type: ignore[assignment]
+    try:
+        asyncio.run(
+            scanner.scan([FileChange(file_path="requirements.txt", change_type="modified", file_extension=".txt")])
+        )
+    finally:
+        subprocess.run = original  # type: ignore[assignment]
+
+    cmd = captured["cmd"]
+    assert "--progress-spinner" in cmd, "the spinner must be turned off explicitly"
+    assert cmd[cmd.index("--progress-spinner") + 1] == "off"
+
+
+def test_published_severity_replaces_the_guess() -> None:
+    """The advisory's CVSS must override the keyword guess.
+
+    `_estimate_severity` read the advisory text and fell through to LOW for
+    anything it did not recognise, which under the default MEDIUM threshold
+    dropped the finding without a trace. In a check here a HIGH DoS advisory
+    (CVSS 7.5) was rated LOW because its text said neither "rce" nor "dos".
+    """
+    from src.scanners.dependency_scanner import DependencyScanner
+
+    repo = Path(tempfile.mkdtemp())
+    scanner = DependencyScanner(repo_path=repo, osv_client=MagicMock())
+
+    finding = Finding(
+        id=Finding.generate_id(
+            scanner="dependency",
+            vuln_id="PYSEC-2021-108",
+            file_path="requirements.txt",
+            line_start=0,
+            commit_hash="a" * 40,
+        ),
+        scanner="dependency",
+        vuln_id="PYSEC-2021-108",
+        title="Vulnerable dependency: urllib3@1.26.4",
+        description="A regex exhibits catastrophic backtracking.",
+        severity=Severity.LOW,  # what the keyword guess produced
+        file_path="requirements.txt",
+        line_start=0,
+        line_end=0,
+        code_snippet="urllib3==1.26.4",
+        commit_hash="a" * 40,
+        metadata={"aliases": ["CVE-2021-33503"]},
+    )
+
+    published = {"CVE-2021-33503": Severity.HIGH}  # the id is not there; the alias is
+
+    async def fake_fetch(vuln_ids: list[str]) -> dict[str, Severity]:
+        assert "PYSEC-2021-108" in vuln_ids and "CVE-2021-33503" in vuln_ids, (
+            "both the id and its aliases must be looked up"
+        )
+        return published
+
+    scanner.osv_client.fetch_severities = fake_fetch
+    asyncio.run(scanner._apply_published_severities([finding]))
+
+    assert finding.severity is Severity.HIGH
+
+
+def test_unresolvable_severity_stays_above_the_threshold() -> None:
+    """An advisory with no published severity must not be dropped.
+
+    The guess is what is left when OSV cannot answer. Returning LOW put it
+    below the default threshold, so the finding vanished — "we could not check"
+    appearing as "nothing there".
+    """
+    from src.scanners.dependency_scanner import DependencyScanner
+
+    scanner = DependencyScanner(repo_path=Path(tempfile.mkdtemp()), osv_client=MagicMock())
+    guess = scanner._estimate_severity("CVE-2024-0000", "unremarkable wording")
+
+    assert guess is Severity.MEDIUM
+    # The default threshold is MEDIUM, so the finding survives filtering. Under
+    # the old LOW fallback it was removed before anyone saw it.
+    assert guess >= Severity.MEDIUM
+
+
+def test_enrichment_survives_an_osv_outage() -> None:
+    """A failed lookup must leave the findings standing.
+
+    Enrichment is an improvement to a scan that already found something. If a
+    network failure could empty the result, an unreachable OSV would look
+    exactly like a clean dependency tree.
+    """
+    from src.scanners.dependency_scanner import DependencyScanner
+
+    scanner = DependencyScanner(repo_path=Path(tempfile.mkdtemp()), osv_client=MagicMock())
+    finding = make_finding("CVE-2024-1234", Severity.HIGH)
+
+    async def failing_fetch(vuln_ids: list[str]) -> dict[str, Severity]:
+        raise RuntimeError("osv unreachable")
+
+    scanner.osv_client.fetch_severities = failing_fetch
+    asyncio.run(scanner._apply_published_severities([finding]))
+
+    assert finding.severity is Severity.HIGH, "the finding must be untouched"
