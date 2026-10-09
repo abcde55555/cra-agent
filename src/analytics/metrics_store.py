@@ -104,37 +104,16 @@ class MetricsStore:
                 )
             """)
 
-            # Commits table
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS commits (
-                    commit_hash TEXT PRIMARY KEY,
-                    branch TEXT NOT NULL,
-                    author TEXT,
-                    committed_at TIMESTAMP NOT NULL,
-                    scanned_at TIMESTAMP,
-                    files_changed INTEGER DEFAULT 0,
-                    lines_added INTEGER DEFAULT 0,
-                    lines_removed INTEGER DEFAULT 0,
-                    findings_introduced INTEGER DEFAULT 0,
-                    findings_fixed INTEGER DEFAULT 0
-                )
-            """)
-
-            # Agent metrics snapshots
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS agent_metrics_snapshots (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    period_start TIMESTAMP NOT NULL,
-                    period_end TIMESTAMP NOT NULL,
-                    metrics_json TEXT NOT NULL,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            """)
+            # `commits` and `agent_metrics_snapshots` used to be created here.
+            # Nothing ever wrote a row to either — the commit-level model
+            # (`CommitMetrics`) had no reader and no writer — so they are gone.
+            # No DROP is issued: a database already on disk keeps the two empty
+            # tables, which is harmless, and dropping them would destroy data if
+            # anyone had put some there.
 
             # Create indexes
             conn.execute("CREATE INDEX IF NOT EXISTS idx_scans_started ON scans(started_at)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_detected ON findings(detected_at)")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_commits_committed ON commits(committed_at)")
 
             conn.commit()
 

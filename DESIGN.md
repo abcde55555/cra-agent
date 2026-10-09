@@ -282,34 +282,32 @@ class JiraTicket(BaseModel):
 
 ## 6. Configuration
 
-All configuration via environment variables + YAML:
+Settings come from the environment, read by `config/settings.py`
+(pydantic-settings). `.env.example` is the full list of variables with
+defaults; there is no YAML settings file.
 
-```yaml
-# config/scanner_rules.yaml
-scanners:
-  dependency:
-    enabled: true
-    tools: ["pip-audit", "osv-scanner"]
-    severity_threshold: "medium"
-  sast:
-    enabled: true
-    tool: "semgrep"
-    rulesets: ["owasp-top-ten", "cwe-top-25"]
-  secrets:
-    enabled: true
-    tool: "gitleaks"
-    allowlist: [".env.example", "test/fixtures/*"]
+```bash
+# Which scanners run, and how strict the threshold is
+SCANNERS_ENABLED=dependency,sast,secrets
+SEVERITY_THRESHOLD=medium
 
-triage:
-  auto_fix_severity: ["critical", "high"]
-  suppress_on_jira_labels: ["known-issue", "false-positive", "accepted-risk"]
-  fix_on_jira_transitions: ["Fix Required", "To Do"]
+# Tool locations, when they are not on PATH
+SEMGREP_RULESETS=p/owasp-top-ten,p/cwe-top-25
 
-cra:
-  sbom_format: "cyclonedx"
-  reporting_authority: "BSI"  # German CRA authority
-  report_exploited_within_hours: 24
+# CRA reporting
+CRA_SBOM_FORMAT=cyclonedx
+CRA_REPORTING_AUTHORITY=BSI          # German CRA authority
+CRA_REPORT_EXPLOITED_WITHIN_HOURS=24
 ```
+
+The one YAML file is `config/repos.yaml`, the monitored-repository list. It is
+written by 控制台 → 监控目标 rather than by hand, and holds, per repository, the
+Jira project its tickets file under and which scanners apply to it.
+
+This section previously documented a `config/scanner_rules.yaml` describing
+scanner tools, triage severities and Jira transitions. No such file shipped and
+nothing read one — the settings it described come from the environment, and the
+Jira transitions are matched in `src/webhook/handlers.py`.
 
 ## 7. Security Considerations
 

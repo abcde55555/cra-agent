@@ -63,7 +63,7 @@ CRA-AGENT/
 ├── config/
 │   ├── __init__.py
 │   ├── settings.py             # App settings (pydantic-settings)
-│   └── scanner_rules.yaml      # Scanner rule definitions
+│   └── repos.yaml              # Monitored repositories (edited by 控制台)
 ├── src/
 │   ├── __init__.py
 │   ├── main.py                 # Entry point / orchestrator

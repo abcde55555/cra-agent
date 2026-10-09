@@ -95,21 +95,6 @@ class FindingMetrics(BaseModel):
     time_to_fix_seconds: float | None = Field(default=None)
 
 
-class CommitMetrics(BaseModel):
-    """Metrics for commit-level analysis."""
-
-    commit_hash: str = Field(description="Commit hash")
-    branch: str = Field(description="Branch name")
-    author: str = Field(description="Commit author")
-    committed_at: datetime = Field(description="Commit timestamp")
-    scanned_at: datetime | None = Field(default=None, description="When scanned")
-    files_changed: int = Field(default=0, description="Files changed in commit")
-    lines_added: int = Field(default=0, description="Lines added")
-    lines_removed: int = Field(default=0, description="Lines removed")
-    findings_introduced: int = Field(default=0, description="New findings from this commit")
-    findings_fixed: int = Field(default=0, description="Findings fixed in this commit")
-
-
 class DashboardSummary(BaseModel):
     """Summary data for dashboard display."""
 
