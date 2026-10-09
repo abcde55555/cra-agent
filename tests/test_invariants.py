@@ -547,3 +547,57 @@ def test_suppression_marks_recorded_findings(temp_dir: Path) -> None:
     assert store.unsuppress_findings_by_vuln("CVE-2024-1234") == 1
     assert store.get_finding("f1").suppressed is False
     assert store.get_finding("f1").suppression_reason is None
+
+
+def test_scan_records_end_to_end(temp_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The whole `scan()` path must reach the database, not just the writer.
+
+    `test_panel_scan_records_its_findings` calls `_record` directly, so it
+    would keep passing if `scan` stopped calling it — which is the failure that
+    caused the fault in the first place. This drives `scan` itself over a local
+    clone, with the scanners stubbed, and reads the result back out of the
+    database.
+    """
+    import git as gitpy
+
+    from src.agents.scanner_agent import ScannerAgent
+    from src.services.repo_scanner import RepoScanner
+
+    # A local clone with two commits, so the scan has a diff to look at.
+    repo_path = temp_dir / "clone"
+    repo_path.mkdir()
+    repo = gitpy.Repo.init(repo_path)
+    repo.git.checkout("-b", "main")
+    (repo_path / "app.py").write_text("print('hello')\n")
+    repo.index.add(["app.py"])
+    repo.index.commit("add app")
+    (repo_path / "app.py").write_text("print('hello')\nprint('world')\n")
+    repo.index.add(["app.py"])
+    repo.index.commit("change app")
+
+    store = MetricsStore(db_path=temp_dir / "m.db")
+    scanner = RepoScanner(
+        workspace=temp_dir,
+        suppression_db=temp_dir / "supp.db",
+        metrics_store=store,
+    )
+    # Cloning needs GitHub; the clone is already on disk.
+    monkeypatch.setattr(scanner, "ensure_cloned", lambda owner, name, branch: repo_path)
+
+    found = make_finding("CVE-2024-9999")
+
+    async def fake_scan_commit(self: ScannerAgent, commit_info: Any, changed_files: Any) -> list[Any]:
+        return [found]
+
+    monkeypatch.setattr(ScannerAgent, "scan_commit", fake_scan_commit)
+
+    outcome = scanner.scan("o/r", "main")
+
+    assert outcome.ok, outcome.error
+    assert [f["vuln_id"] for f in outcome.findings] == ["CVE-2024-9999"]
+
+    scans = store.get_scans()
+    assert len(scans) == 1, "the scan row must be written"
+    assert scans[0].findings_count == 1
+    assert scans[0].commit_hash == outcome.commit_hash
+    assert store.get_finding(found.id) is not None, "the finding must be written"
