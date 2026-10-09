@@ -695,6 +695,9 @@ def _render_actions() -> None:
                 st.caption("结果已写入数据库，可在「问题 / 工单 / PR」里查看。")
 
     st.markdown("---")
+    _render_clone_repos()
+
+    st.markdown("---")
     _render_backfill()
 
     st.markdown("---")
@@ -711,6 +714,62 @@ def _render_actions() -> None:
         language="bash",
     )
     st.caption("运行状态见终端输出；结果会写入仪表盘的数据库，刷新本页即可看到。")
+
+
+def _render_clone_repos() -> None:
+    """Clone the monitored repositories into the local workspace.
+
+    Scanning clones on demand, so this is not required to scan. It is here
+    because 补建工单 needs the commits to exist in a local clone before it can
+    re-run them, and pulling them all down once beats discovering that
+    repository by repository.
+
+    This replaces the GitHub page's version, which shelled out to a bare
+    `git clone` over the public URL. `RepoScanner.ensure_cloned` does the same
+    work with the App's installation token, so private repositories clone too.
+    """
+    repos = _watchlist().load()
+    st.markdown("#### 克隆仓库")
+    st.caption("把监控中的仓库克隆到本地工作区 `./repos`。已存在的会更新到所选分支的最新提交。")
+
+    if not repos:
+        st.info("先在「监控目标」里加一个仓库。")
+        return
+
+    targets = [r for r in repos if r.enabled] or list(repos)
+    if st.button("克隆全部仓库"):
+        from config.settings import get_settings
+        from src.services.repo_scanner import RepoScanner
+
+        settings = get_settings()
+        scanner = RepoScanner(
+            workspace=Path("./repos"),
+            suppression_db=Path(settings.suppression_db_path),
+            github_client=github_client(),
+        )
+
+        cloned: list[str] = []
+        failed: list[tuple[str, str]] = []
+
+        progress = st.progress(0.0, text="准备克隆…")
+        for done, repo in enumerate(targets, start=1):
+            progress.progress(done / len(targets), text=f"克隆 {repo.name}…")
+            branch = repo.branches[0] if repo.branches else "main"
+            try:
+                scanner.ensure_cloned(repo.owner, repo.repo, branch)
+                cloned.append(repo.name)
+            except RuntimeError as e:
+                # ensure_cloned raises with git's own last stderr line, which is
+                # the reason (missing repository, bad credentials, no network).
+                failed.append((repo.name, str(e)))
+        progress.empty()
+
+        if cloned:
+            st.success(f"已更新 {len(cloned)} 个仓库：" + "、".join(f"`{n}`" for n in cloned))
+        for name, reason in failed:
+            st.error(f"`{name}` 克隆失败：{reason}")
+        if not cloned and not failed:
+            st.info("没有需要克隆的仓库。")
 
 
 def _render_backfill() -> None:
