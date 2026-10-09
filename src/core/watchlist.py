@@ -3,9 +3,14 @@
 Backed by config/repos.yaml so the list is reviewable, diffable and free of
 secrets. The dashboard writes it, the agent reads it.
 
-Each monitored repository names the Jira project its findings are filed under,
-so different products' vulnerabilities stay in separate backlogs. A repository
-without one falls back to the global default.
+The file holds one section, `repositories`. It used to carry a `global` block of
+defaults that no code read and that `save` rewrote on every edit, so it read as
+configuration while changing nothing — removing it from the file alone would not
+have held.
+
+Each entry names the Jira project its findings are filed under. That key is
+stored and shown in 控制台, but nothing files tickets by it: `jira_project_for`
+has no callers, and the polling agent files no tickets at all.
 """
 
 from __future__ import annotations
@@ -20,9 +25,9 @@ from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-# Scanner categories the code implements. The shipped file lists tool names
-# (bandit, semgrep, trivy, gitleaks) which the agent does not recognise, so
-# they are translated rather than copied through.
+# Scanner categories the code implements. Files written before the names were
+# normalised list tool names (bandit, semgrep, trivy, gitleaks) instead, so
+# those are translated rather than dropped.
 SCANNER_ALIASES = {
     "bandit": "sast",
     "semgrep": "sast",
@@ -62,15 +67,20 @@ class MonitoredRepo:
         return self.name.count("/") == 1 and all(self.name.split("/"))
 
     def to_yaml(self) -> dict[str, Any]:
-        """Render as the mapping stored in repos.yaml."""
+        """Render as the mapping stored in repos.yaml.
+
+        The keys are exactly the ones `from_yaml` reads back. `language` and
+        `severity_threshold` used to be written as well, always as `""` and
+        `"medium"`: nothing read either, and a constant value advertised a
+        per-repository control that did not exist. The severity threshold is a
+        single setting for the whole agent (`SEVERITY_THRESHOLD`).
+        """
         return {
             "name": self.name,
             "description": self.description,
             "enabled": self.enabled,
             "branches": list(self.branches),
-            "language": "",
             "scanners": list(self.scanners) or list(KNOWN_SCANNERS),
-            "severity_threshold": "medium",
             "jira": {"project_key": self.jira_project_key},
         }
 
@@ -129,7 +139,11 @@ class Watchlist:
         return [r for r in repos if r.name]
 
     def save(self, repos: list[MonitoredRepo]) -> None:
-        """Write the monitored repositories, preserving the global section.
+        """Write the monitored repositories.
+
+        Top-level keys already in the file are left alone, so a hand-written
+        section is not lost by a panel edit. The `global` block this method
+        used to add itself is not, because nothing read it.
 
         Args:
             repos: Repositories to store.
@@ -141,22 +155,10 @@ class Watchlist:
             except yaml.YAMLError:
                 raw = {}
 
-        raw.setdefault("global", self._default_global())
         raw["repositories"] = [r.to_yaml() for r in repos]
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(yaml.safe_dump(raw, sort_keys=False, allow_unicode=True))
-
-    @staticmethod
-    def _default_global() -> dict[str, Any]:
-        """Global defaults written when the file has no global section."""
-        return {
-            "branches": list(DEFAULT_BRANCHES),
-            "scanners": list(KNOWN_SCANNERS),
-            "severity_threshold": "medium",
-            "auto_create_tickets": True,
-            "auto_report_eu_vd": False,
-        }
 
     def add(self, repo: MonitoredRepo) -> list[MonitoredRepo]:
         """Add a repository, replacing any entry with the same name.

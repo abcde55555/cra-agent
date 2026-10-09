@@ -300,9 +300,11 @@ CRA_REPORTING_AUTHORITY=BSI          # German CRA authority
 CRA_REPORT_EXPLOITED_WITHIN_HOURS=24
 ```
 
-The one YAML file is `config/repos.yaml`, the monitored-repository list. It is
-written by 控制台 → 监控目标 rather than by hand, and holds, per repository, the
-Jira project its tickets file under and which scanners apply to it.
+The one YAML file is `config/repos.yaml`, the monitored-repository list. 控制台
+→ 监控目标 writes it and reads hand edits back, and it holds, per repository,
+the Jira project its tickets file under and which scanners apply to it. The
+severity threshold is *not* per repository: it is the single `SEVERITY_THRESHOLD`
+setting above.
 
 This section previously documented a `config/scanner_rules.yaml` describing
 scanner tools, triage severities and Jira transitions. No such file shipped and

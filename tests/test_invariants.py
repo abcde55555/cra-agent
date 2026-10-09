@@ -17,6 +17,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+import yaml
 
 from src.agents.scanner_agent import KNOWN_SCANNERS, ScannerAgent, ScannerConfig
 from src.analytics.metrics_store import MetricsStore
@@ -28,6 +29,7 @@ from src.analytics.models import (
     ScanMetrics,
 )
 from src.core.models import CommitInfo, Finding, Severity
+from src.core.watchlist import MonitoredRepo, Watchlist
 from src.scanners.suppression_store import SuppressionStore
 from src.webhook.handlers import FIX_TRANSITIONS, RESCAN_TRANSITIONS, SUPPRESS_TRANSITIONS
 
@@ -601,3 +603,69 @@ def test_scan_records_end_to_end(temp_dir: Path, monkeypatch: pytest.MonkeyPatch
     assert scans[0].findings_count == 1
     assert scans[0].commit_hash == outcome.commit_hash
     assert store.get_finding(found.id) is not None, "the finding must be written"
+
+
+# =============================================================================
+# The watchlist file must hold what is read, and only what is read
+# =============================================================================
+
+# Exactly the keys `from_yaml` reads back. A key written beyond these is stored,
+# displayed and acted on by nothing.
+WATCHLIST_ENTRY_KEYS = {"name", "description", "enabled", "branches", "scanners", "jira"}
+
+
+def test_saved_watchlist_has_no_section_nothing_reads(temp_dir: Path) -> None:
+    """The panel must not write configuration that no code consumes.
+
+    `save` added a `global` block of defaults on every write — branches,
+    scanners, threshold, two flags — and nothing read any of it. It came back
+    each time a repository was edited, which is why deleting it from
+    `config/repos.yaml` alone would not have held.
+    """
+    path = temp_dir / "repos.yaml"
+    Watchlist(path).save([MonitoredRepo(name="o/r", jira_project_key="CRA")])
+
+    raw = yaml.safe_load(path.read_text())
+    assert set(raw) == {"repositories"}, "the file must hold nothing but the repositories"
+    assert set(raw["repositories"][0]) == WATCHLIST_ENTRY_KEYS
+
+
+def test_watchlist_entry_writes_only_what_it_reads_back() -> None:
+    """A written field must be one `from_yaml` reads.
+
+    `to_yaml` also emitted `language` (always `""`) and `severity_threshold`
+    (always `"medium"`). Neither was read, and a constant implied a
+    per-repository control that does not exist — the threshold is one setting
+    for the whole agent.
+    """
+    assert set(MonitoredRepo(name="o/r").to_yaml()) == WATCHLIST_ENTRY_KEYS
+
+
+def test_a_monitored_repo_survives_a_round_trip() -> None:
+    """Nothing a repository carries may be lost by writing and reading it."""
+    repo = MonitoredRepo(
+        name="o/r",
+        description="d",
+        enabled=False,
+        branches=["main", "dev"],
+        jira_project_key="CRA",
+        scanners=["sast"],
+    )
+    assert MonitoredRepo.from_yaml(repo.to_yaml()) == repo
+
+
+def test_editing_one_repo_keeps_a_hand_written_section(tmp_path: Path) -> None:
+    """A section a user added by hand must survive a panel edit.
+
+    `save` reads the file back and only replaces `repositories`, so anything
+    else in it is preserved. Removing the `global` block must not have turned
+    that into 'rewrite the file from scratch'.
+    """
+    path = tmp_path / "repos.yaml"
+    path.write_text("custom:\n  note: keep me\nrepositories: []\n")
+
+    Watchlist(path).add(MonitoredRepo(name="o/r"))
+
+    raw = yaml.safe_load(path.read_text())
+    assert raw["custom"] == {"note": "keep me"}
+    assert [r["name"] for r in raw["repositories"]] == ["o/r"]
