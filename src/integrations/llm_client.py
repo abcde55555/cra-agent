@@ -30,14 +30,46 @@ logger = get_logger(__name__)
 SESSION_HEADER = "x-opencode-session"
 GATEWAYS_REQUIRING_SESSION = ("opencode.ai",)
 
+
+def _sdk_retryable_errors() -> tuple[type[BaseException], ...]:
+    """Collect the provider SDKs' transient-failure types.
+
+    Both SDKs ship with their langchain integration, and are imported
+    defensively so a deployment with only one provider still loads.
+    """
+    found: list[type[BaseException]] = []
+    for module_name in ("openai", "anthropic"):
+        try:
+            module = __import__(module_name)
+        except ImportError:
+            continue
+        for name in ("APIConnectionError", "APITimeoutError", "InternalServerError", "RateLimitError"):
+            exc = getattr(module, name, None)
+            if isinstance(exc, type) and issubclass(exc, BaseException):
+                found.append(exc)
+    return tuple(found)
+
+
 # Failures worth retrying: the connection broke, not the request. Provider
 # errors such as a 400 or an invalid payload are deliberately absent — repeating
 # those just wastes time.
+#
+# The SDK types are needed as well as the raw ones. A dropped connection does
+# not arrive as `httpx.TransportError`: both SDKs wrap transport failures in
+# their own classes first (langchain raises `OpenAIConnectionError`, a subclass
+# of `openai.APIConnectionError`), so matching only the raw classes meant this
+# loop never retried anything. What did retry was the SDK's own built-in
+# retries, which `max_retries` does not control — so the parameter documented as
+# "attempts per request" was inert, and the retry policy lived in two places
+# neither of which was this one. The SDK retries are now switched off in
+# `_get_openai_client` / `_get_anthropic_client`, leaving this as the only place
+# that decides.
 RETRYABLE_ERRORS: tuple[type[BaseException], ...] = (
     httpx.TransportError,
     ssl.SSLError,
     ConnectionError,
     TimeoutError,
+    *_sdk_retryable_errors(),
 )
 
 
@@ -59,6 +91,7 @@ class LLMClient:
         session_id: str = "",
         extra_headers: dict[str, str] | None = None,
         max_retries: int = 3,
+        timeout_seconds: float = 120.0,
     ) -> None:
         """Initialize the LLM client.
 
@@ -74,6 +107,12 @@ class LLMClient:
             extra_headers: Additional HTTP headers for every request.
             max_retries: Attempts per request before giving up, for transient
                 transport failures only.
+            timeout_seconds: Ceiling on a single attempt. Without one a stalled
+                gateway holds the request open until the SDK's own default,
+                which is ten minutes — measured here as 306s spent waiting for
+                an `SSL_read` that ended in eof. A timed-out attempt raises
+                `APITimeoutError`, which `RETRYABLE_ERRORS` covers, so it
+                becomes a retry rather than a lost assessment.
         """
         self.provider = provider
         self.model = model
@@ -82,6 +121,7 @@ class LLMClient:
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.max_retries = max_retries
+        self.timeout_seconds = timeout_seconds
 
         # A session id only has to stay stable for the life of one conversation
         # so the gateway can route and cache consistently — one id per client
@@ -133,6 +173,12 @@ class LLMClient:
                     temperature=self.temperature,
                     max_tokens=self.max_tokens,
                     default_headers=self.extra_headers or None,
+                    # Retries are `_invoke_with_retry`'s job. langchain defaults
+                    # this to 2, which multiplied against our loop for failures
+                    # both layers match and left `max_retries` unable to say how
+                    # many attempts a request actually gets.
+                    max_retries=0,
+                    timeout=self.timeout_seconds,
                 )
             except ImportError:
                 logger.error("langchain_openai not installed")
@@ -150,6 +196,10 @@ class LLMClient:
                     api_key=self.api_key,
                     temperature=self.temperature,
                     max_tokens=self.max_tokens,
+                    # See the note on the OpenAI client: retries belong to
+                    # `_invoke_with_retry`, not to the SDK.
+                    max_retries=0,
+                    timeout=self.timeout_seconds,
                 )
             except ImportError:
                 logger.error("langchain_anthropic not installed")

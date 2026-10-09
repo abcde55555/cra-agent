@@ -669,3 +669,50 @@ def test_editing_one_repo_keeps_a_hand_written_section(tmp_path: Path) -> None:
     raw = yaml.safe_load(path.read_text())
     assert raw["custom"] == {"note": "keep me"}
     assert [r["name"] for r in raw["repositories"]] == ["o/r"]
+
+
+# =============================================================================
+# The LLM client's retry policy must be the one it documents
+# =============================================================================
+
+
+def test_transport_failures_are_retryable() -> None:
+    """A dropped connection must be retryable, or the retry loop is dead.
+
+    `RETRYABLE_ERRORS` listed only raw `httpx`/`ssl`/builtin classes, and the
+    provider SDKs wrap transport failures in their own types first — a dropped
+    connection arrives as `openai.APIConnectionError` (langchain raises
+    `OpenAIConnectionError`, a subclass). Nothing matched, so `max_retries` was
+    inert and the retries that did happen were the SDK's built-in ones, which
+    the parameter does not control.
+    """
+    from langchain_openai.chat_models.base import OpenAIConnectionError
+
+    from src.integrations.llm_client import RETRYABLE_ERRORS
+
+    assert issubclass(OpenAIConnectionError, RETRYABLE_ERRORS), "a dropped connection must be caught by the retry loop"
+
+
+def test_sdk_level_retries_are_disabled() -> None:
+    """The SDK must not add retries of its own on top of ours.
+
+    langchain defaults `max_retries` to 2. Left at the default, a failure both
+    layers match is attempted repeatedly at each level, the wall time multiplies
+    — one triage measured 166s against a 38s baseline — and `max_retries` no
+    longer describes how many attempts a request gets.
+    """
+    from config.settings import get_settings
+    from src.integrations.llm_client import LLMClient
+
+    settings = get_settings()
+    client = LLMClient(
+        provider="openai",
+        model=settings.llm_model,
+        api_key="test-key",
+        base_url=settings.openai_base_url,
+        timeout_seconds=42.0,
+    )
+    built = client._get_openai_client()
+
+    assert built.max_retries == 0, "retries belong to _invoke_with_retry alone"
+    assert built.request_timeout == 42.0, "a stalled attempt must be bounded"
