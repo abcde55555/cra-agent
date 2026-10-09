@@ -124,12 +124,19 @@ class Settings(BaseSettings):
     # -------------------------------------------------------------------------
     # EU Vulnerability Database (EUVD)
     # -------------------------------------------------------------------------
+    # Connection settings for the EUVD reporting client
+    # (src/integrations/eu_vd_client.py). Nothing calls that client yet — it is
+    # the integration point that gets wired up once ENISA supplies a real
+    # endpoint — so these describe how it would connect, not a running feed.
+    #
+    # EUVD_AUTO_SYNC and EUVD_REFRESH_INTERVAL_HOURS used to sit here. The only
+    # reader was src/services/euvd_scheduler.py, which nothing started, so the
+    # values looked like a running schedule while no sync ever happened. Both
+    # went with the scheduler.
     euvd_api_key: str = ""
     euvd_base_url: str = "https://eu-vd.enisa.europa.eu/api/v1"
     euvd_organization_id: str = "CRA-AGENT-001"
     euvd_dry_run: bool = True
-    euvd_auto_sync: bool = True
-    euvd_refresh_interval_hours: int = 4
 
     # -------------------------------------------------------------------------
     # GitHub App Integration

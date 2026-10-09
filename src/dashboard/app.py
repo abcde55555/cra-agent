@@ -528,22 +528,14 @@ def render_euvd() -> None:
     )
 
     st.markdown("#### 当前配置")
+    # There is no 自动同步 / 同步间隔 tile here. Both were read out of .env and
+    # acted on by nothing — the scheduler that consumed them was never started —
+    # so they read as a running job while no sync ever happened. The settings and
+    # that scheduler are both gone now; the remaining tiles are the ones with a
+    # fact behind them.
     with st.container(horizontal=True):
         st.metric("接入状态", "未接入" if not client_wired else "已接入", border=True)
         st.metric("上报开关", "试运行" if settings.euvd_dry_run else "真实上报", border=True)
-        # These two are values read out of .env, and nothing acts on them: no
-        # scheduler is started anywhere in the codebase, so no periodic sync
-        # happens at any interval. They were shown as status ("已开启"), which
-        # read as a running job — say instead what they are.
-        st.metric(
-            "自动同步",
-            "已配置开启（未生效）" if settings.euvd_auto_sync else "已配置关闭",
-            border=True,
-        )
-        st.metric("同步间隔", f"{settings.euvd_refresh_interval_hours} 小时（未生效）", border=True)
-    st.caption(
-        "「自动同步」与「同步间隔」是 `.env` 里的配置值。当前代码里没有任何地方启动定时任务，因此不会按该间隔自动同步。"
-    )
 
     st.markdown("#### 接口地址")
     st.markdown(
