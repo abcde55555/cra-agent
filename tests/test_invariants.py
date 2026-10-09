@@ -306,7 +306,6 @@ def test_vuln_id_is_recovered_from_a_label(temp_dir: Path) -> None:
     database failed to extract — so a suppression triggered from Jira answered
     "no vuln_id" and wrote no rule.
     """
-    from src.analytics.models import FindingMetrics
     from src.webhook.handlers import JiraWebhookHandler
 
     store = MetricsStore(db_path=temp_dir / "m.db")
@@ -398,6 +397,130 @@ def test_skip_reason_survives_a_database_round_trip(temp_dir: Path) -> None:
 # =============================================================================
 
 
+def test_rescan_does_not_erase_ticket_or_pull_request(temp_dir: Path) -> None:
+    """A re-scan must not wipe the lifecycle a pipeline run recorded.
+
+    Finding ids are derived from the scanner, vulnerability, file, line and
+    commit, so a panel scan of the same commit produces the same ids as the
+    pipeline run before it. `record_finding` replaces the row, which is right
+    for the pipeline — it is writing the lifecycle — but a panel scan runs with
+    no Jira and no fixer, so replacing would blank the ticket key and pull
+    request it knows nothing about. That is why the panel writes through
+    `record_finding_if_absent`.
+    """
+    store = MetricsStore(db_path=temp_dir / "m.db")
+    finding = FindingMetrics(
+        finding_id="f1",
+        vuln_id="CVE-2024-1234",
+        scanner="sast",
+        severity="high",
+        file_path="a.py",
+        detected_at=datetime.now(),
+    )
+    store.record_finding(finding, scan_id="s1")
+    store.update_finding_ticket("f1", "CRA-9", datetime.now())
+    store.update_finding_fix(
+        "f1",
+        fix_started_at=datetime.now(),
+        fix_completed_at=datetime.now(),
+        pr_url="https://github.com/o/r/pull/1",
+    )
+
+    assert store.record_finding_if_absent(finding, scan_id="s2") is False, "the finding already exists"
+
+    after = store.get_finding("f1")
+    assert after is not None
+    assert after.ticket_key == "CRA-9"
+    assert after.pr_url == "https://github.com/o/r/pull/1"
+    assert after.fix_completed_at is not None
+
+
+def test_first_scan_inserts_the_finding(temp_dir: Path) -> None:
+    """The guard must not stop genuinely new findings from being recorded."""
+    store = MetricsStore(db_path=temp_dir / "m.db")
+    finding = FindingMetrics(
+        finding_id="f2",
+        vuln_id=None,
+        scanner="secrets",
+        severity="critical",
+        file_path="b.env",
+        detected_at=datetime.now(),
+    )
+    assert store.record_finding_if_absent(finding, scan_id="s1") is True
+    assert store.get_finding("f2") is not None
+
+
+# =============================================================================
+# A panel scan must land in the database it is shown from
+# =============================================================================
+
+
+def test_panel_scan_records_its_findings(temp_dir: Path) -> None:
+    """A panel scan writes the scan and the findings it produced.
+
+    It used to write nothing: the page that ran it was the only record, so a
+    scan started from the panel never appeared on 扫描记录 or 漏洞发现, and was
+    absent from every count on 总览.
+    """
+    from src.services.repo_scanner import RepoScanner, ScanOutcome
+
+    store = MetricsStore(db_path=temp_dir / "m.db")
+    scanner = RepoScanner(
+        workspace=temp_dir / "repos",
+        suppression_db=temp_dir / "supp.db",
+        metrics_store=store,
+    )
+
+    outcome = ScanOutcome(repo="o/r", branch="main", commit_hash="a" * 40, files_scanned=3)
+    kept = make_finding("CVE-2024-0001")
+    suppressed = make_finding("CVE-2024-0002")
+    scanner._record(outcome, [kept, suppressed], {suppressed.id}, datetime.now())
+
+    scans = store.get_scans()
+    assert len(scans) == 1
+    assert scans[0].findings_count == 2
+    assert scans[0].suppressed_count == 1
+    assert scans[0].commit_hash == "a" * 40
+    assert outcome.scan_id, "the outcome carries the scan it wrote"
+
+    assert store.get_finding(kept.id).suppressed is False
+    assert store.get_finding(suppressed.id).suppressed is True
+
+
+def test_panel_scan_records_a_skip_rather_than_a_failure(temp_dir: Path) -> None:
+    """A commit with nothing to scan is recorded as skipped, not as a run.
+
+    Without this the database cannot tell "looked, nothing to check" from
+    "never looked", and a skip counted as a failure would drag the success rate.
+    """
+    from src.services.repo_scanner import RepoScanner, ScanOutcome
+
+    store = MetricsStore(db_path=temp_dir / "m.db")
+    scanner = RepoScanner(
+        workspace=temp_dir / "repos",
+        suppression_db=temp_dir / "supp.db",
+        metrics_store=store,
+    )
+
+    outcome = ScanOutcome(repo="o/r", branch="main", commit_hash="b" * 40)
+    scanner._record(outcome, [], set(), datetime.now(), skip_reason="这个提交没有改动文件")
+
+    scan = store.get_scans()[0]
+    assert scan.was_skipped is True
+    assert scan.success is True, "nothing was checked, so nothing failed"
+
+
+def test_panel_scan_without_a_store_records_nothing(temp_dir: Path) -> None:
+    """The store is optional; a scan must still complete without one."""
+    from src.services.repo_scanner import RepoScanner, ScanOutcome
+
+    scanner = RepoScanner(workspace=temp_dir / "repos", suppression_db=temp_dir / "supp.db")
+    outcome = ScanOutcome(repo="o/r", branch="main", commit_hash="c" * 40)
+    scanner._record(outcome, [], set(), datetime.now())
+
+    assert outcome.scan_id == ""
+
+
 def test_suppression_marks_recorded_findings(temp_dir: Path) -> None:
     """Writing a rule must also mark the findings already recorded.
 
@@ -405,7 +528,6 @@ def test_suppression_marks_recorded_findings(temp_dir: Path) -> None:
     Without this the rule took effect on future scans while the dashboard's
     suppressed count stayed at zero however many rules existed.
     """
-    from src.analytics.models import FindingMetrics
 
     store = MetricsStore(db_path=temp_dir / "m.db")
     store.record_finding(

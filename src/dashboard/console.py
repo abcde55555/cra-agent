@@ -632,6 +632,7 @@ def _render_actions() -> None:
     st.markdown("#### 立即扫描")
     st.caption(
         "只运行扫描器，不调用大模型、不建工单、不开 PR，通常几秒到几十秒返回。"
+        "扫描结果会写入数据库，可在「问题 / 工单 / PR」里看到。"
         "完整流水线（评估 + 建单 + 修复）请用下面的命令跑。"
     )
 
@@ -657,6 +658,7 @@ def _render_actions() -> None:
             suppression_db=Path(settings.suppression_db_path),
             github_client=github_client(),
             scanner_config=scanner_config,
+            metrics_store=_metrics_store(),
         )
 
         st.caption(f"将使用扫描器：{'、'.join(scanner_config.enabled)}")
@@ -683,6 +685,14 @@ def _render_actions() -> None:
                         st.markdown(f"**描述**　{finding['description'][:400]}")
                         if finding.get("code_snippet"):
                             st.code(finding["code_snippet"], language="text")
+
+            # Suppressed findings are recorded but not listed above, so say how
+            # many there were — otherwise a run that found three issues and
+            # suppressed two looks the same as one that found one.
+            if outcome.suppressed_count:
+                st.caption(f"另有 {outcome.suppressed_count} 个问题命中抑制规则，未在此列出，但已记入数据库。")
+            if outcome.scan_id:
+                st.caption("结果已写入数据库，可在「问题 / 工单 / PR」里查看。")
 
     st.markdown("---")
     _render_backfill()

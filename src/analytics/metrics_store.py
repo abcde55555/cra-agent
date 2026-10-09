@@ -263,48 +263,95 @@ class MetricsStore:
     # Finding Metrics
     # -------------------------------------------------------------------------
 
+    # Shared by both finding writers so the column list and the value tuple
+    # cannot drift apart; the placeholder count is derived from the tuple.
+    _FINDING_COLUMNS = (
+        "finding_id, scan_id, vuln_id, scanner, severity, file_path, "
+        "detected_at, triaged_at, ticket_created_at, ticket_key, "
+        "fix_started_at, fix_completed_at, pr_url, "
+        "suppressed, suppression_reason, "
+        "time_to_triage_seconds, time_to_ticket_seconds, time_to_fix_seconds"
+    )
+
+    @staticmethod
+    def _finding_values(metrics: FindingMetrics, scan_id: str | None) -> tuple[Any, ...]:
+        """Build the INSERT values for one finding."""
+        return (
+            metrics.finding_id,
+            scan_id,
+            metrics.vuln_id,
+            metrics.scanner,
+            metrics.severity,
+            metrics.file_path,
+            metrics.detected_at.isoformat(),
+            metrics.triaged_at.isoformat() if metrics.triaged_at else None,
+            metrics.ticket_created_at.isoformat() if metrics.ticket_created_at else None,
+            metrics.ticket_key,
+            metrics.fix_started_at.isoformat() if metrics.fix_started_at else None,
+            metrics.fix_completed_at.isoformat() if metrics.fix_completed_at else None,
+            metrics.pr_url,
+            1 if metrics.suppressed else 0,
+            metrics.suppression_reason,
+            metrics.time_to_triage_seconds,
+            metrics.time_to_ticket_seconds,
+            metrics.time_to_fix_seconds,
+        )
+
+    def _write_finding(self, metrics: FindingMetrics, scan_id: str | None, *, replace: bool) -> bool:
+        """Insert a finding row, reporting whether it was written.
+
+        Args:
+            metrics: Finding metrics to record.
+            scan_id: Associated scan ID.
+            replace: When True an existing row is overwritten; when False it is
+                left alone.
+
+        Returns:
+            True when a row was inserted, False when one already existed.
+        """
+        verb = "INSERT OR REPLACE" if replace else "INSERT OR IGNORE"
+        values = self._finding_values(metrics, scan_id)
+        placeholders = ", ".join("?" * len(values))
+
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.execute(
+                f"{verb} INTO findings ({self._FINDING_COLUMNS}) VALUES ({placeholders})",
+                values,
+            )
+            inserted = cursor.rowcount > 0
+            conn.commit()
+
+        return inserted
+
     def record_finding(self, metrics: FindingMetrics, scan_id: str | None = None) -> None:
-        """Record a finding.
+        """Record a finding, overwriting any row with the same id.
 
         Args:
             metrics: Finding metrics to record.
             scan_id: Associated scan ID.
         """
-        with sqlite3.connect(self.db_path) as conn:
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO findings
-                (finding_id, scan_id, vuln_id, scanner, severity, file_path,
-                 detected_at, triaged_at, ticket_created_at, ticket_key,
-                 fix_started_at, fix_completed_at, pr_url,
-                 suppressed, suppression_reason,
-                 time_to_triage_seconds, time_to_ticket_seconds, time_to_fix_seconds)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-                (
-                    metrics.finding_id,
-                    scan_id,
-                    metrics.vuln_id,
-                    metrics.scanner,
-                    metrics.severity,
-                    metrics.file_path,
-                    metrics.detected_at.isoformat(),
-                    metrics.triaged_at.isoformat() if metrics.triaged_at else None,
-                    metrics.ticket_created_at.isoformat() if metrics.ticket_created_at else None,
-                    metrics.ticket_key,
-                    metrics.fix_started_at.isoformat() if metrics.fix_started_at else None,
-                    metrics.fix_completed_at.isoformat() if metrics.fix_completed_at else None,
-                    metrics.pr_url,
-                    1 if metrics.suppressed else 0,
-                    metrics.suppression_reason,
-                    metrics.time_to_triage_seconds,
-                    metrics.time_to_ticket_seconds,
-                    metrics.time_to_fix_seconds,
-                ),
-            )
-            conn.commit()
-
+        self._write_finding(metrics, scan_id, replace=True)
         logger.debug("Recorded finding", finding_id=metrics.finding_id, severity=metrics.severity)
+
+    def record_finding_if_absent(self, metrics: FindingMetrics, scan_id: str | None = None) -> bool:
+        """Record a finding only when nothing with its id is stored yet.
+
+        Finding ids are derived from the scanner, vulnerability, file, line and
+        commit, so re-scanning a commit yields the ids it yielded before. The
+        panel's scan runs without the ticketing and fixing steps, so it uses
+        this instead of `record_finding`: overwriting the row would erase the
+        ticket key, pull request URL and fix timestamps that a pipeline run had
+        recorded for the same finding. A scan contributes what it found and
+        leaves the rest of the lifecycle alone.
+
+        Args:
+            metrics: Finding metrics to record.
+            scan_id: Scan that found it.
+
+        Returns:
+            True when the finding was inserted, False when it was already there.
+        """
+        return self._write_finding(metrics, scan_id, replace=False)
 
     def update_finding_ticket(self, finding_id: str, ticket_key: str, ticket_created_at: datetime) -> None:
         """Update finding with ticket information.
