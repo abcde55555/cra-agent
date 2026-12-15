@@ -54,9 +54,13 @@ class SuppressionStore:
                     jira_issue_key TEXT,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     expires_at TIMESTAMP,
-                    created_by TEXT DEFAULT 'agent'
+                    created_by TEXT DEFAULT 'agent',
+                    repository TEXT
                 )
             """)
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(suppressions)")}
+            if "repository" not in columns:
+                conn.execute("ALTER TABLE suppressions ADD COLUMN repository TEXT")
 
             # Create index for faster lookups
             conn.execute("""
@@ -76,6 +80,7 @@ class SuppressionStore:
         jira_issue_key: str | None = None,
         expires_days: int | None = None,
         created_by: str = "agent",
+        repository: str | None = None,
     ) -> Suppression:
         """Add a new suppression rule.
 
@@ -104,14 +109,15 @@ class SuppressionStore:
             created_at=datetime.utcnow(),
             expires_at=expires_at,
             created_by=created_by,
+            repository=repository,
         )
 
         with sqlite3.connect(self.db_path) as conn:
             conn.execute(
                 """
                 INSERT INTO suppressions
-                (id, vuln_id, file_pattern, reason, jira_issue_key, created_at, expires_at, created_by)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (id, vuln_id, file_pattern, reason, jira_issue_key, created_at, expires_at, created_by, repository)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
                 (
                     suppression.id,
@@ -122,6 +128,7 @@ class SuppressionStore:
                     suppression.created_at.isoformat(),
                     suppression.expires_at.isoformat() if suppression.expires_at else None,
                     suppression.created_by,
+                    suppression.repository,
                 ),
             )
             conn.commit()
@@ -209,6 +216,7 @@ class SuppressionStore:
                 created_at=datetime.fromisoformat(row[5]),
                 expires_at=datetime.fromisoformat(row[6]) if row[6] else None,
                 created_by=row[7],
+                repository=row[8] if len(row) > 8 else None,
             )
             suppressions.append(suppression)
 
@@ -257,6 +265,7 @@ class SuppressionStore:
                 created_at=datetime.fromisoformat(row[5]),
                 expires_at=datetime.fromisoformat(row[6]) if row[6] else None,
                 created_by=row[7],
+                repository=row[8] if len(row) > 8 else None,
             )
             suppressions.append(suppression)
 

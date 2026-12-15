@@ -151,6 +151,7 @@ class CommitInfo(BaseModel):
     timestamp: datetime = Field(description="Commit timestamp")
     branch: str = Field(description="Branch name")
     parent_hash: str | None = Field(default=None, description="Parent commit hash")
+    repository: str = Field(default="", description="Repository owner/name")
 
 
 # =============================================================================
@@ -183,9 +184,12 @@ class Finding(BaseModel):
         file_path: str,
         line_start: int,
         commit_hash: str,
+        occurrence_id: str | None = None,
     ) -> str:
         """Generate a deterministic finding ID."""
         raw = f"{scanner}:{vuln_id or 'unknown'}:{file_path}:{line_start}:{commit_hash[:12]}"
+        if occurrence_id is not None:
+            raw = f"{raw}:{occurrence_id}"
         return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
     @property
@@ -230,6 +234,7 @@ class Suppression(BaseModel):
     created_at: datetime = Field(default_factory=datetime.utcnow)
     expires_at: datetime | None = Field(default=None, description="Optional expiry date")
     created_by: str = Field(default="agent", description="Who created the suppression")
+    repository: str | None = Field(default=None, description="Repository slug; None applies globally")
 
     @property
     def is_expired(self) -> bool:
@@ -243,6 +248,8 @@ class Suppression(BaseModel):
         if self.is_expired:
             return False
         if self.vuln_id != finding.vuln_id:
+            return False
+        if self.repository and self.repository.lower() != str((finding.metadata or {}).get("repository", "")).lower():
             return False
         if self.file_pattern:
             import fnmatch

@@ -38,6 +38,7 @@ class BaseScanner(ABC):
         # Path(...).relative_to(self.repo_path) calls on tool output working.
         self.repo_path = Path(repo_path).resolve()
         self.severity_threshold = severity_threshold
+        self.last_error: str | None = None
 
     @abstractmethod
     def name(self) -> str:
@@ -98,6 +99,7 @@ class BaseScanner(ABC):
         Returns:
             Filtered list of findings.
         """
+        self.last_error = None
         if not self.is_applicable(files):
             logger.debug("Scanner not applicable", scanner=self.name())
             return []
@@ -119,4 +121,5 @@ class BaseScanner(ABC):
 
         except Exception as e:
             logger.error("Scanner failed", scanner=self.name(), error=str(e))
+            self.last_error = f"{self.name()}: {type(e).__name__}: {e}"
             return []

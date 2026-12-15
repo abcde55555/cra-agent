@@ -1,9 +1,8 @@
-"""Metrics store — SQLite database for tracking agent metrics and effectiveness.
+"""Metrics store — SQLite database for tracking what the agent did.
 
 Stores:
 - Scan metrics (per commit)
 - Finding metrics (lifecycle tracking)
-- Agent performance metrics
 """
 
 from __future__ import annotations
@@ -15,6 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from src.analytics.models import (
+    ESTIMATE_HOURS_PER_FIX,
+    ESTIMATE_HOURS_PER_TICKET,
     DashboardSummary,
     FindingMetrics,
     ScanMetrics,
@@ -84,6 +85,7 @@ class MetricsStore:
                     finding_id TEXT PRIMARY KEY,
                     scan_id TEXT,
                     vuln_id TEXT,
+                    repository TEXT DEFAULT '',
                     scanner TEXT NOT NULL,
                     severity TEXT NOT NULL,
                     file_path TEXT NOT NULL,
@@ -102,38 +104,20 @@ class MetricsStore:
                     FOREIGN KEY (scan_id) REFERENCES scans(scan_id)
                 )
             """)
+            finding_columns = {row[1] for row in conn.execute("PRAGMA table_info(findings)")}
+            if "repository" not in finding_columns:
+                conn.execute("ALTER TABLE findings ADD COLUMN repository TEXT DEFAULT ''")
 
-            # Commits table
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS commits (
-                    commit_hash TEXT PRIMARY KEY,
-                    branch TEXT NOT NULL,
-                    author TEXT,
-                    committed_at TIMESTAMP NOT NULL,
-                    scanned_at TIMESTAMP,
-                    files_changed INTEGER DEFAULT 0,
-                    lines_added INTEGER DEFAULT 0,
-                    lines_removed INTEGER DEFAULT 0,
-                    findings_introduced INTEGER DEFAULT 0,
-                    findings_fixed INTEGER DEFAULT 0
-                )
-            """)
-
-            # Agent metrics snapshots
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS agent_metrics_snapshots (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    period_start TIMESTAMP NOT NULL,
-                    period_end TIMESTAMP NOT NULL,
-                    metrics_json TEXT NOT NULL,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            """)
+            # `commits` and `agent_metrics_snapshots` used to be created here.
+            # Nothing ever wrote a row to either — the commit-level model
+            # (`CommitMetrics`) had no reader and no writer — so they are gone.
+            # No DROP is issued: a database already on disk keeps the two empty
+            # tables, which is harmless, and dropping them would destroy data if
+            # anyone had put some there.
 
             # Create indexes
             conn.execute("CREATE INDEX IF NOT EXISTS idx_scans_started ON scans(started_at)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_detected ON findings(detected_at)")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_commits_committed ON commits(committed_at)")
 
             conn.commit()
 
@@ -262,48 +246,96 @@ class MetricsStore:
     # Finding Metrics
     # -------------------------------------------------------------------------
 
+    # Shared by both finding writers so the column list and the value tuple
+    # cannot drift apart; the placeholder count is derived from the tuple.
+    _FINDING_COLUMNS = (
+        "finding_id, scan_id, vuln_id, repository, scanner, severity, file_path, "
+        "detected_at, triaged_at, ticket_created_at, ticket_key, "
+        "fix_started_at, fix_completed_at, pr_url, "
+        "suppressed, suppression_reason, "
+        "time_to_triage_seconds, time_to_ticket_seconds, time_to_fix_seconds"
+    )
+
+    @staticmethod
+    def _finding_values(metrics: FindingMetrics, scan_id: str | None) -> tuple[Any, ...]:
+        """Build the INSERT values for one finding."""
+        return (
+            metrics.finding_id,
+            scan_id,
+            metrics.vuln_id,
+            metrics.repository,
+            metrics.scanner,
+            metrics.severity,
+            metrics.file_path,
+            metrics.detected_at.isoformat(),
+            metrics.triaged_at.isoformat() if metrics.triaged_at else None,
+            metrics.ticket_created_at.isoformat() if metrics.ticket_created_at else None,
+            metrics.ticket_key,
+            metrics.fix_started_at.isoformat() if metrics.fix_started_at else None,
+            metrics.fix_completed_at.isoformat() if metrics.fix_completed_at else None,
+            metrics.pr_url,
+            1 if metrics.suppressed else 0,
+            metrics.suppression_reason,
+            metrics.time_to_triage_seconds,
+            metrics.time_to_ticket_seconds,
+            metrics.time_to_fix_seconds,
+        )
+
+    def _write_finding(self, metrics: FindingMetrics, scan_id: str | None, *, replace: bool) -> bool:
+        """Insert a finding row, reporting whether it was written.
+
+        Args:
+            metrics: Finding metrics to record.
+            scan_id: Associated scan ID.
+            replace: When True an existing row is overwritten; when False it is
+                left alone.
+
+        Returns:
+            True when a row was inserted, False when one already existed.
+        """
+        verb = "INSERT OR REPLACE" if replace else "INSERT OR IGNORE"
+        values = self._finding_values(metrics, scan_id)
+        placeholders = ", ".join("?" * len(values))
+
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.execute(
+                f"{verb} INTO findings ({self._FINDING_COLUMNS}) VALUES ({placeholders})",
+                values,
+            )
+            inserted = cursor.rowcount > 0
+            conn.commit()
+
+        return inserted
+
     def record_finding(self, metrics: FindingMetrics, scan_id: str | None = None) -> None:
-        """Record a finding.
+        """Record a finding, overwriting any row with the same id.
 
         Args:
             metrics: Finding metrics to record.
             scan_id: Associated scan ID.
         """
-        with sqlite3.connect(self.db_path) as conn:
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO findings
-                (finding_id, scan_id, vuln_id, scanner, severity, file_path,
-                 detected_at, triaged_at, ticket_created_at, ticket_key,
-                 fix_started_at, fix_completed_at, pr_url,
-                 suppressed, suppression_reason,
-                 time_to_triage_seconds, time_to_ticket_seconds, time_to_fix_seconds)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-                (
-                    metrics.finding_id,
-                    scan_id,
-                    metrics.vuln_id,
-                    metrics.scanner,
-                    metrics.severity,
-                    metrics.file_path,
-                    metrics.detected_at.isoformat(),
-                    metrics.triaged_at.isoformat() if metrics.triaged_at else None,
-                    metrics.ticket_created_at.isoformat() if metrics.ticket_created_at else None,
-                    metrics.ticket_key,
-                    metrics.fix_started_at.isoformat() if metrics.fix_started_at else None,
-                    metrics.fix_completed_at.isoformat() if metrics.fix_completed_at else None,
-                    metrics.pr_url,
-                    1 if metrics.suppressed else 0,
-                    metrics.suppression_reason,
-                    metrics.time_to_triage_seconds,
-                    metrics.time_to_ticket_seconds,
-                    metrics.time_to_fix_seconds,
-                ),
-            )
-            conn.commit()
-
+        self._write_finding(metrics, scan_id, replace=True)
         logger.debug("Recorded finding", finding_id=metrics.finding_id, severity=metrics.severity)
+
+    def record_finding_if_absent(self, metrics: FindingMetrics, scan_id: str | None = None) -> bool:
+        """Record a finding only when nothing with its id is stored yet.
+
+        Finding ids are derived from the scanner, vulnerability, file, line and
+        commit, so re-scanning a commit yields the ids it yielded before. The
+        panel's scan runs without the ticketing and fixing steps, so it uses
+        this instead of `record_finding`: overwriting the row would erase the
+        ticket key, pull request URL and fix timestamps that a pipeline run had
+        recorded for the same finding. A scan contributes what it found and
+        leaves the rest of the lifecycle alone.
+
+        Args:
+            metrics: Finding metrics to record.
+            scan_id: Scan that found it.
+
+        Returns:
+            True when the finding was inserted, False when it was already there.
+        """
+        return self._write_finding(metrics, scan_id, replace=False)
 
     def update_finding_ticket(self, finding_id: str, ticket_key: str, ticket_created_at: datetime) -> None:
         """Update finding with ticket information.
@@ -387,7 +419,7 @@ class MetricsStore:
             )
             conn.commit()
 
-    def suppress_findings_by_vuln(self, vuln_id: str, reason: str) -> int:
+    def suppress_findings_by_vuln(self, vuln_id: str, reason: str, repository: str | None = None) -> int:
         """Mark every finding with a given vulnerability ID as suppressed.
 
         Suppression rules are stored per vulnerability, in a separate database
@@ -408,8 +440,9 @@ class MetricsStore:
 
         with sqlite3.connect(self.db_path) as conn:
             cursor = conn.execute(
-                "UPDATE findings SET suppressed = 1, suppression_reason = ? WHERE vuln_id = ?",
-                (reason, vuln_id),
+                "UPDATE findings SET suppressed = 1, suppression_reason = ? WHERE vuln_id = ? "
+                "AND (? IS NULL OR repository = ?)",
+                (reason, vuln_id, repository, repository),
             )
             conn.commit()
             return cursor.rowcount or 0
@@ -427,7 +460,7 @@ class MetricsStore:
             )
             conn.commit()
 
-    def unsuppress_findings_by_vuln(self, vuln_id: str) -> int:
+    def unsuppress_findings_by_vuln(self, vuln_id: str, repository: str | None = None) -> int:
         """Clear the suppressed mark from every finding with a vulnerability ID.
 
         The counterpart to suppress_findings_by_vuln, for when a Jira ticket is
@@ -444,8 +477,9 @@ class MetricsStore:
 
         with sqlite3.connect(self.db_path) as conn:
             cursor = conn.execute(
-                "UPDATE findings SET suppressed = 0, suppression_reason = NULL WHERE vuln_id = ?",
-                (vuln_id,),
+                "UPDATE findings SET suppressed = 0, suppression_reason = NULL WHERE vuln_id = ? "
+                "AND (? IS NULL OR repository = ?)",
+                (vuln_id, repository, repository),
             )
             conn.commit()
             return cursor.rowcount or 0
@@ -531,6 +565,7 @@ class MetricsStore:
         return FindingMetrics(
             finding_id=row["finding_id"],
             vuln_id=row["vuln_id"],
+            repository=row["repository"] if "repository" in row.keys() else "",
             scanner=row["scanner"],
             severity=row["severity"],
             file_path=row["file_path"],
@@ -613,7 +648,9 @@ class MetricsStore:
             total_findings = conn.execute("SELECT COUNT(*) FROM findings").fetchone()[0]
             total_tickets = conn.execute("SELECT COUNT(*) FROM findings WHERE ticket_key IS NOT NULL").fetchone()[0]
             total_fixes = conn.execute("SELECT COUNT(*) FROM findings WHERE fix_completed_at IS NOT NULL").fetchone()[0]
-            total_prs = conn.execute("SELECT COUNT(*) FROM findings WHERE pr_url IS NOT NULL").fetchone()[0]
+            # Findings with a PR URL recorded, which is not the same as merged
+            # pull requests — see DashboardSummary.findings_with_pr.
+            findings_with_pr = conn.execute("SELECT COUNT(*) FROM findings WHERE pr_url IS NOT NULL").fetchone()[0]
 
             # Recent findings
             recent_findings_rows = conn.execute(
@@ -645,11 +682,12 @@ class MetricsStore:
             """
             ).fetchall()
 
-        # Calculate effectiveness (simplified)
+        # Mean of the ticketed and fixed fractions. A ratio of the store's own
+        # counts, which is why the field it lands in is named `estimated_*`.
         effectiveness = 0.0
         if total_findings > 0:
             triage_rate = total_tickets / total_findings
-            fix_rate = total_fixes / total_findings if total_findings > 0 else 0
+            fix_rate = total_fixes / total_findings
             effectiveness = (triage_rate + fix_rate) / 2
 
         return DashboardSummary(
@@ -667,9 +705,14 @@ class MetricsStore:
             total_findings=total_findings,
             total_tickets=total_tickets,
             total_fixes=total_fixes,
-            total_prs_merged=total_prs,
-            overall_effectiveness=effectiveness,
-            time_saved_hours=(total_tickets * 0.25 + total_fixes * 2) / 60,  # Estimated
+            findings_with_pr=findings_with_pr,
+            estimated_effectiveness=effectiveness,
+            # The coefficients are already in hours, so there is no conversion
+            # here. The previous version divided by 60 as well and so reported
+            # one sixtieth of the estimate its own coefficients describe.
+            estimated_time_saved_hours=(
+                total_tickets * ESTIMATE_HOURS_PER_TICKET + total_fixes * ESTIMATE_HOURS_PER_FIX
+            ),
             recent_findings=[
                 {
                     "id": r[0],

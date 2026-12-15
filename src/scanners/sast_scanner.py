@@ -170,6 +170,7 @@ class SASTScanner(BaseScanner):
                 # fails to parse, reporting the problem in "errors" alongside an
                 # empty "results" — surface it rather than look like a clean run.
                 for err in semgrep_data.get("errors") or []:
+                    self.last_error = "sast: semgrep reported scan errors"
                     logger.error(
                         "semgrep reported an error",
                         code=err.get("code"),
@@ -178,6 +179,7 @@ class SASTScanner(BaseScanner):
 
                 findings = self._parse_semgrep_output(semgrep_data, scannable_files)
             elif result.returncode != 0:
+                self.last_error = f"sast: semgrep produced no output (exit {result.returncode})"
                 logger.error(
                     "semgrep produced no output",
                     returncode=result.returncode,
@@ -185,8 +187,10 @@ class SASTScanner(BaseScanner):
                 )
 
         except subprocess.TimeoutExpired:
+            self.last_error = "sast: semgrep timed out"
             logger.error("semgrep timeout", files=len(file_paths))
         except Exception as e:
+            self.last_error = f"sast: {type(e).__name__}: {e}"
             logger.error("semgrep failed", error=str(e))
 
         return findings
@@ -217,6 +221,8 @@ class SASTScanner(BaseScanner):
             path = result.get("path", "")
             start_line = result.get("start", {}).get("line", 0)
             end_line = result.get("end", {}).get("line", 0)
+            start_column = result.get("start", {}).get("col", 0)
+            end_column = result.get("end", {}).get("col", 0)
             message = result.get("extra", {}).get("message", "")
             severity_str = result.get("extra", {}).get("severity", "WARNING")
             code_snippet = result.get("extra", {}).get("lines", "")
@@ -250,6 +256,7 @@ class SASTScanner(BaseScanner):
                     file_path=rel_path,
                     line_start=start_line,
                     commit_hash=commit_hash,
+                    occurrence_id=f"{start_column}:{end_column}" if start_column or end_column else None,
                 ),
                 scanner=self.name(),
                 vuln_id=vuln_id,
@@ -262,6 +269,8 @@ class SASTScanner(BaseScanner):
                 code_snippet=code_snippet,
                 metadata={
                     "check_id": check_id,
+                    "start_column": start_column,
+                    "end_column": end_column,
                     "semgrep_metadata": metadata,
                 },
                 commit_hash=commit_hash,

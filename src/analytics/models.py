@@ -1,6 +1,8 @@
-"""Analytics data models for metrics tracking and ROI calculation.
+"""Analytics data models for metrics tracking.
 
-These models track agent performance, effectiveness, and business value.
+These models record what the agent did: which commits were scanned, which
+findings came out, and what happened to each one. The few summary figures
+that are estimates rather than measurements say so in their names.
 """
 
 from __future__ import annotations
@@ -9,6 +11,14 @@ from datetime import datetime
 from typing import Any
 
 from pydantic import BaseModel, Field
+
+# Coefficients behind `DashboardSummary.estimated_time_saved_hours`.
+#
+# They are hand-picked, not measured: nothing in this system records how long a
+# ticket or a fix actually took, so these stand in for a baseline that was never
+# captured. In hours, so the sum needs no further conversion.
+ESTIMATE_HOURS_PER_TICKET = 0.25
+ESTIMATE_HOURS_PER_FIX = 2.0
 
 
 class SeverityDistribution(BaseModel):
@@ -68,6 +78,7 @@ class FindingMetrics(BaseModel):
 
     finding_id: str = Field(description="Finding identifier")
     vuln_id: str | None = Field(default=None, description="CVE/CWE identifier")
+    repository: str = Field(default="", description="Repository owner/name")
     scanner: str = Field(description="Scanner that detected it")
     severity: str = Field(description="Severity level")
     file_path: str = Field(description="File where found")
@@ -83,21 +94,6 @@ class FindingMetrics(BaseModel):
     time_to_triage_seconds: float | None = Field(default=None)
     time_to_ticket_seconds: float | None = Field(default=None)
     time_to_fix_seconds: float | None = Field(default=None)
-
-
-class CommitMetrics(BaseModel):
-    """Metrics for commit-level analysis."""
-
-    commit_hash: str = Field(description="Commit hash")
-    branch: str = Field(description="Branch name")
-    author: str = Field(description="Commit author")
-    committed_at: datetime = Field(description="Commit timestamp")
-    scanned_at: datetime | None = Field(default=None, description="When scanned")
-    files_changed: int = Field(default=0, description="Files changed in commit")
-    lines_added: int = Field(default=0, description="Lines added")
-    lines_removed: int = Field(default=0, description="Lines removed")
-    findings_introduced: int = Field(default=0, description="New findings from this commit")
-    findings_fixed: int = Field(default=0, description="Findings fixed in this commit")
 
 
 class DashboardSummary(BaseModel):
@@ -125,12 +121,23 @@ class DashboardSummary(BaseModel):
     total_findings: int = Field(default=0)
     total_tickets: int = Field(default=0)
     total_fixes: int = Field(default=0)
-    total_prs_merged: int = Field(default=0)
 
-    # Effectiveness
-    overall_effectiveness: float = Field(default=0.0)
-    roi_percentage: float = Field(default=0.0)
-    time_saved_hours: float = Field(default=0.0)
+    # Findings carrying a recorded PR URL. Deliberately not called a merge
+    # count: nothing asks GitHub whether a pull request was merged, and when no
+    # GitHub App is configured the stored URL can be a compare link rather than
+    # a pull request at all.
+    findings_with_pr: int = Field(default=0)
+
+    # Derived, not measured. Both are computed from the counts above with fixed
+    # coefficients — see ESTIMATE_HOURS_PER_TICKET / ESTIMATE_HOURS_PER_FIX —
+    # so they track the agent's own bookkeeping and nothing outside it.
+    #
+    # `estimated_effectiveness` is the mean of the ticketed and fixed fractions.
+    # `roi_percentage` used to sit here and was never computed by anything, so
+    # it read as zero everywhere; it is gone rather than filled in with a figure
+    # no one could justify.
+    estimated_effectiveness: float = Field(default=0.0)
+    estimated_time_saved_hours: float = Field(default=0.0)
 
     # Recent activity
     recent_findings: list[dict[str, Any]] = Field(default_factory=list)

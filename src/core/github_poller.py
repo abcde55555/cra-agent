@@ -8,6 +8,7 @@ checks for new commits and triggers scans.
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -36,6 +37,7 @@ class GitHubPoller:
         repos_config_path: Path,
         poll_interval_seconds: int = 60,
         scan_callback: Callable | None = None,
+        cursor_db_path: Path | None = None,
     ) -> None:
         """Initialize the GitHub poller.
 
@@ -49,9 +51,13 @@ class GitHubPoller:
         self.repos_config_path = repos_config_path
         self.poll_interval_seconds = poll_interval_seconds
         self.scan_callback = scan_callback
+        self.cursor_db_path = Path(cursor_db_path or repos_config_path.with_suffix(".poll-state.db"))
+        self.cursor_db_path.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(self.cursor_db_path) as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS poll_cursors (repo_key TEXT PRIMARY KEY, sha TEXT NOT NULL)")
+            self._last_scanned = dict(conn.execute("SELECT repo_key, sha FROM poll_cursors").fetchall())
 
         # Track last scanned commit per repo
-        self._last_scanned: dict[str, str] = {}
         self._running = False
         self._repos_config: dict[str, Any] = {}
 
@@ -107,22 +113,29 @@ class GitHubPoller:
 
         try:
             # Get recent commits
-            commits = await self.github_client.list_recent_commits(
-                owner=owner,
-                repo=repo,
-                branch=branch,
-                limit=10,
-            )
+            commits = []
+            last_sha = self._last_scanned.get(repo_key)
+            for page in range(1, 101):
+                batch = await self.github_client.list_recent_commits(
+                    owner=owner,
+                    repo=repo,
+                    branch=branch,
+                    limit=100,
+                    page=page,
+                )
+                if not batch:
+                    break
+                commits.extend(batch)
+                if not last_sha or any(c["sha"] == last_sha for c in batch) or len(batch) < 100:
+                    break
 
             if not commits:
                 return []
 
             latest_sha = commits[0]["sha"]
-            last_sha = self._last_scanned.get(repo_key)
 
             # First time scanning this repo
             if not last_sha:
-                self._last_scanned[repo_key] = latest_sha
                 logger.info(
                     "First scan for repo",
                     repo=f"{owner}/{repo}",
@@ -138,13 +151,16 @@ class GitHubPoller:
 
             # Find new commits
             new_commits = []
+            found_cursor = False
             for commit in commits:
                 if commit["sha"] == last_sha:
+                    found_cursor = True
                     break
                 new_commits.append(commit)
 
-            # Update last scanned
-            self._last_scanned[repo_key] = latest_sha
+            if not found_cursor:
+                logger.error("Poll cursor is older than fetched history; refusing to skip commits", repo=repo_key)
+                return []
 
             logger.info(
                 "Found new commits",
@@ -153,7 +169,7 @@ class GitHubPoller:
                 count=len(new_commits),
             )
 
-            return new_commits
+            return list(reversed(new_commits))
 
         except Exception as e:
             logger.error(
@@ -187,21 +203,37 @@ class GitHubPoller:
             new_commits = await self.check_for_new_commits(owner, repo, branch)
 
             if new_commits and self.scan_callback:
+                all_succeeded = True
                 for commit in new_commits:
                     try:
-                        await self.scan_callback(
+                        succeeded = await self.scan_callback(
                             owner=owner,
                             repo=repo,
                             branch=branch,
                             commit=commit,
                             repo_config=repo_config,
                         )
+                        if succeeded is False:
+                            all_succeeded = False
+                            break
                     except Exception as e:
+                        all_succeeded = False
                         logger.error(
                             "Scan callback failed",
                             commit=commit.get("sha", "")[:7],
                             error=str(e),
                         )
+                        break
+                if all_succeeded:
+                    latest_sha = new_commits[-1]["sha"]
+                    repo_key = f"{owner}/{repo}:{branch}"
+                    with sqlite3.connect(self.cursor_db_path) as conn:
+                        conn.execute(
+                            "INSERT INTO poll_cursors(repo_key, sha) VALUES (?, ?) "
+                            "ON CONFLICT(repo_key) DO UPDATE SET sha=excluded.sha",
+                            (repo_key, latest_sha),
+                        )
+                    self._last_scanned[repo_key] = latest_sha
 
     async def poll_all_repositories(self) -> None:
         """Poll all configured repositories once."""

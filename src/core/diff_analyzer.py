@@ -83,10 +83,14 @@ class DiffAnalyzer:
 
             if commit.parents:
                 parent = commit.parents[0]
-                diffs = commit.diff(parent, create_patch=True)
+                # DiffTree.diff(other) describes changes from the tree on the
+                # left to the tree on the right. Keep the parent on the left
+                # so additions/removals and hunk line numbers use the commit
+                # being scanned as the new side.
+                diffs = parent.diff(commit, create_patch=True)
             else:
                 # Initial commit - diff against empty tree
-                diffs = commit.diff(git.NULL_TREE, create_patch=True)
+                diffs = git.NULL_TREE.diff(commit, create_patch=True)
 
             file_changes: list[FileChange] = []
 
@@ -104,7 +108,7 @@ class DiffAnalyzer:
 
         except Exception as e:
             logger.error("Error analyzing commit", commit=commit_hash[:7], error=str(e))
-            return []
+            raise RuntimeError(f"cannot analyze commit {commit_hash[:7]}: {e}") from e
 
     def _parse_diff(self, diff: git.Diff, commit_hash: str) -> FileChange | None:
         """Parse a single git diff into a FileChange object.
@@ -158,8 +162,8 @@ class DiffAnalyzer:
             )
 
         except Exception as e:
-            logger.warning("Error parsing diff", error=str(e))
-            return None
+            logger.error("Error parsing diff", path=diff.b_path or diff.a_path, error=str(e))
+            raise RuntimeError(f"cannot parse diff for {diff.b_path or diff.a_path}: {e}") from e
 
     def _parse_hunks(self, diff_text: str) -> list[Hunk]:
         """Parse unified diff text into Hunk objects.

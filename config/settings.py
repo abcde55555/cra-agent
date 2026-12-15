@@ -62,11 +62,9 @@ class Settings(BaseSettings):
     jira_email: str = ""
     jira_api_token: str = ""
     jira_webhook_secret: str = ""
-    # Jira Cloud only sends an HMAC signature (X-Hub-Signature) if the webhook
-    # was registered that way; its default webhooks carry no signature. With
-    # this enabled a Jira webhook that does not sign its payload is rejected
-    # with 401, so leave it off until the Jira webhook is configured to sign.
-    jira_webhook_verify_signature: bool = False
+    # Compatibility setting. The endpoint always enforces HMAC; Jira must be
+    # configured to sign webhook requests regardless of this value.
+    jira_webhook_verify_signature: bool = True
     jira_issue_type: str = "Bug"
     jira_labels: str = "cra-agent,security,vulnerability"
     jira_component: str = "Security"
@@ -108,6 +106,7 @@ class Settings(BaseSettings):
     # -------------------------------------------------------------------------
     webhook_host: str = "0.0.0.0"  # noqa: S104 — container default, override via WEBHOOK_HOST
     webhook_port: int = 8080
+    control_api_token: str = ""
 
     # -------------------------------------------------------------------------
     # Fixer Agent
@@ -124,12 +123,19 @@ class Settings(BaseSettings):
     # -------------------------------------------------------------------------
     # EU Vulnerability Database (EUVD)
     # -------------------------------------------------------------------------
+    # Connection settings for the EUVD reporting client
+    # (src/integrations/eu_vd_client.py). Nothing calls that client yet — it is
+    # the integration point that gets wired up once ENISA supplies a real
+    # endpoint — so these describe how it would connect, not a running feed.
+    #
+    # EUVD_AUTO_SYNC and EUVD_REFRESH_INTERVAL_HOURS used to sit here. The only
+    # reader was src/services/euvd_scheduler.py, which nothing started, so the
+    # values looked like a running schedule while no sync ever happened. Both
+    # went with the scheduler.
     euvd_api_key: str = ""
     euvd_base_url: str = "https://eu-vd.enisa.europa.eu/api/v1"
     euvd_organization_id: str = "CRA-AGENT-001"
     euvd_dry_run: bool = True
-    euvd_auto_sync: bool = True
-    euvd_refresh_interval_hours: int = 4
 
     # -------------------------------------------------------------------------
     # GitHub App Integration
@@ -144,7 +150,7 @@ class Settings(BaseSettings):
     @property
     def github_enabled(self) -> bool:
         """Check if GitHub integration is configured."""
-        return bool(self.github_app_id and self.github_private_key_path.exists())
+        return bool(self.github_app_id and self.github_installation_id and self.github_private_key_path.exists())
 
     @property
     def github_private_key(self) -> str:

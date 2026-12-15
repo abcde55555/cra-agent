@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from src.core.finding_identity import finding_fingerprint
 from src.core.models import JiraTicket, TriagedFinding
 from src.utils.http import describe_error
 from src.utils.logger import get_logger
@@ -20,9 +21,8 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-# Label prefix tying a ticket to the finding it was filed for. Shared with the
-# webhook handler, which reads it back to find the vulnerability a ticket
-# covers.
+# Label prefix tying a ticket to a stable finding fingerprint. Shared with the
+# webhook handler; finding IDs remain commit-scoped in the metrics database.
 FINDING_LABEL_PREFIX = "cra-finding-"
 
 
@@ -168,15 +168,26 @@ class JiraAgent:
         logger.info("Creating Jira tickets", count=len(findings))
 
         tickets: list[JiraTicket] = []
+        tickets_by_fingerprint: dict[str, JiraTicket] = {}
+        deduplicated = 0
 
         for finding in findings:
-            ticket = await self.create_ticket(finding)
+            fingerprint = finding_fingerprint(finding)
+            existing = tickets_by_fingerprint.get(fingerprint)
+            if existing:
+                ticket = existing.model_copy(update={"finding_id": finding.id})
+                deduplicated += 1
+            else:
+                ticket = await self.create_ticket(finding)
+                tickets_by_fingerprint[fingerprint] = ticket
             tickets.append(ticket)
 
         successful = sum(1 for t in tickets if t.key != "FAILED")
         logger.info(
             "Ticket creation completed",
             total=len(tickets),
+            unique_findings=len(tickets_by_fingerprint),
+            deduplicated=deduplicated,
             successful=successful,
             failed=len(tickets) - successful,
         )
@@ -247,6 +258,7 @@ class JiraAgent:
             f"*Severity*: {finding.triage.severity.value}",
             f"*Exploitability*: {finding.triage.exploitability.value}",
             f"*Scanner*: {finding.scanner}",
+            f"*Repository*: {finding.metadata.get('repository', '')}",
             # Inline monospace is {{...}} in Jira wiki markup. {code} is the
             # *block* macro, and using it inline leaves the markers visible as
             # literal text — visible in CRA-12, filed before this was fixed.
@@ -313,16 +325,16 @@ class JiraAgent:
         return priority_map.get(severity, "Medium")
 
     @staticmethod
-    def finding_label(finding_id: str) -> str:
+    def finding_label(finding: TriagedFinding) -> str:
         """Return the label that ties a ticket to its finding.
 
         Args:
-            finding_id: The finding's id.
+            finding: The finding.
 
         Returns:
             A label Jira accepts (no whitespace).
         """
-        return f"{FINDING_LABEL_PREFIX}{finding_id[:12]}"
+        return f"{FINDING_LABEL_PREFIX}{finding_fingerprint(finding)}"
 
     async def _find_existing_ticket(self, finding: TriagedFinding) -> dict[str, Any] | None:
         """Look for a ticket already filed for this finding.
@@ -334,7 +346,7 @@ class JiraAgent:
             The existing issue, or None when there is none or Jira cannot be
             searched (in which case creating a ticket is the safer default).
         """
-        jql = f'project = "{self.project_key}" AND labels = "{self.finding_label(finding.id)}"'
+        jql = f'project = "{self.project_key}" AND labels = "{self.finding_label(finding)}"'
         try:
             issues = await self.jira_client.search_issues(jql, max_results=1)
         except Exception as e:
@@ -364,7 +376,7 @@ class JiraAgent:
         labels.append(f"severity-{finding.triage.severity.value}")
         labels.append(f"scanner-{finding.scanner}")
         # Ties the ticket to its finding so a re-run can find it again.
-        labels.append(self.finding_label(finding.id))
+        labels.append(self.finding_label(finding))
 
         if finding.vuln_id:
             label = self._as_label(finding.vuln_id)

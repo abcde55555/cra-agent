@@ -10,14 +10,12 @@ import asyncio
 import json
 import subprocess
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import Any
 
 from src.core.models import FileChange, Finding, Severity
+from src.integrations.osv_client import OSVClient
 from src.scanners.base_scanner import BaseScanner
 from src.utils.logger import get_logger
-
-if TYPE_CHECKING:
-    pass
 
 logger = get_logger(__name__)
 
@@ -58,6 +56,7 @@ class DependencyScanner(BaseScanner):
         repo_path: Path,
         severity_threshold: Severity = Severity.MEDIUM,
         pip_audit_path: str = "pip-audit",
+        osv_client: Any | None = None,
     ) -> None:
         """Initialize the dependency scanner.
 
@@ -65,9 +64,12 @@ class DependencyScanner(BaseScanner):
             repo_path: Path to the git repository.
             severity_threshold: Minimum severity to report.
             pip_audit_path: Path to pip-audit executable.
+            osv_client: Client used to look up published severities. A default
+                one is used when omitted.
         """
         super().__init__(repo_path, severity_threshold)
         self.pip_audit_path = pip_audit_path
+        self.osv_client = osv_client if osv_client is not None else OSVClient()
 
     def name(self) -> str:
         """Return scanner identifier."""
@@ -100,7 +102,66 @@ class DependencyScanner(BaseScanner):
             file_findings = await self._scan_file(dep_file)
             findings.extend(file_findings)
 
+        if findings:
+            await self._apply_published_severities(findings)
+
         return findings
+
+    async def _apply_published_severities(self, findings: list[Finding]) -> None:
+        """Replace guessed severities with the advisory's own CVSS.
+
+        pip-audit reports no severity, so `_estimate_severity` guesses from
+        words in the advisory text and falls through to LOW. Under the default
+        MEDIUM threshold that drops findings silently — including, in a check
+        here, a HIGH denial-of-service advisory whose text said neither "rce"
+        nor "dos".
+
+        The published vector is looked up instead. Both the reported identifier
+        and its aliases are offered, because the reported one is usually a
+        `PYSEC-…` entry that carries no severity while its CVE alias does. A
+        finding whose vector cannot be resolved keeps the guess: wrong is worse
+        than absent, but absent would mean dropping it.
+
+        Args:
+            findings: Findings to adjust in place.
+        """
+        # Every identifier that might carry an answer, per finding, in the order
+        # they should be tried.
+        candidates: dict[str, list[str]] = {}
+        for finding in findings:
+            if not finding.vuln_id:
+                continue
+            aliases = [str(a) for a in (finding.metadata.get("aliases") or []) if a]
+            candidates[finding.id] = [finding.vuln_id, *aliases]
+
+        wanted = [vuln_id for ids in candidates.values() for vuln_id in ids]
+        try:
+            resolved = await self.osv_client.fetch_severities(wanted)
+        except Exception as e:
+            # Enrichment is an improvement, not a requirement: a scan that found
+            # something must still report it when OSV is unreachable.
+            logger.warning("Could not resolve published severities", error=str(e))
+            return
+
+        if not resolved:
+            return
+
+        updated = 0
+        for finding in findings:
+            for vuln_id in candidates.get(finding.id, []):
+                severity = resolved.get(vuln_id)
+                if severity is not None:
+                    if severity != finding.severity:
+                        updated += 1
+                    finding.severity = severity
+                    break
+
+        logger.info(
+            "Applied published severities",
+            findings=len(findings),
+            changed=updated,
+            resolved_ids=len(resolved),
+        )
 
     def _get_dependency_files(self, files: list[FileChange]) -> list[FileChange]:
         """Filter to only dependency-related files."""
@@ -157,6 +218,16 @@ class DependencyScanner(BaseScanner):
                 "--format",
                 "json",
                 "--desc",
+                # pip-audit draws a progress spinner while it resolves, and the
+                # spinner goes to *stdout* — the same stream as the JSON report.
+                # Left on, `json.loads` below raises on the leading escape
+                # sequences, the broad `except` below logs "pip-audit failed",
+                # and the scan returns no findings at all. Measured on pip-audit
+                # 2.10.1: 51597 bytes of spinner-wrapped output that will not
+                # parse, against 20 findings from the same command with this
+                # flag. Every dependency scan was silently finding nothing.
+                "--progress-spinner",
+                "off",
             ]
 
             result = await asyncio.to_thread(
@@ -174,7 +245,10 @@ class DependencyScanner(BaseScanner):
             if result.stdout:
                 audit_data = json.loads(result.stdout)
                 findings = self._parse_pip_audit_output(audit_data, file_change)
-            elif result.returncode != 0:
+            else:
+                self.last_error = (
+                    f"dependency: pip-audit produced no output for {file_change.file_path} (exit {result.returncode})"
+                )
                 logger.error(
                     "pip-audit produced no output",
                     file=file_change.file_path,
@@ -183,8 +257,10 @@ class DependencyScanner(BaseScanner):
                 )
 
         except subprocess.TimeoutExpired:
+            self.last_error = f"dependency: pip-audit timed out for {file_change.file_path}"
             logger.error("pip-audit timeout", file=file_change.file_path)
         except Exception as e:
+            self.last_error = f"dependency: {type(e).__name__}: {e} ({file_change.file_path})"
             logger.error("pip-audit failed", file=file_change.file_path, error=str(e))
 
         return findings
@@ -249,6 +325,10 @@ class DependencyScanner(BaseScanner):
                         "package": package_name,
                         "version": package_version,
                         "fix_versions": fix_versions,
+                        # Kept because the reported id is usually a PYSEC entry,
+                        # which carries no severity; the CVE or GHSA alias
+                        # usually does, and that is what gets looked up.
+                        "aliases": [str(a) for a in (vuln.get("aliases") or []) if a],
                     },
                     commit_hash="",  # Will be set by caller
                 )
@@ -283,7 +363,18 @@ class DependencyScanner(BaseScanner):
         return []
 
     def _estimate_severity(self, vuln_id: str, description: str) -> Severity:
-        """Estimate severity based on CVE ID and description.
+        """Guess a severity from the advisory text.
+
+        A fallback for advisories whose published CVSS could not be resolved —
+        `_apply_published_severities` replaces this wherever it can. It reads
+        words, so it is only as good as the wording: an advisory that describes
+        a denial of service as "resource exhaustion" matches nothing here.
+
+        Because of that, the unmatched case is MEDIUM rather than LOW. LOW sat
+        below the default threshold, so every advisory whose text this did not
+        recognise was dropped without appearing anywhere — the outcome being
+        "we did not check" dressed up as "nothing wrong". MEDIUM at least
+        surfaces it for a human.
 
         Args:
             vuln_id: CVE identifier.
@@ -294,12 +385,12 @@ class DependencyScanner(BaseScanner):
         """
         desc_lower = description.lower()
 
-        # Check for critical keywords
         if any(kw in desc_lower for kw in ["remote code execution", "rce", "arbitrary code"]):
             return Severity.CRITICAL
         elif any(kw in desc_lower for kw in ["sql injection", "command injection", "ssrf"]):
             return Severity.HIGH
-        elif any(kw in desc_lower for kw in ["xss", "cross-site scripting", "dos"]):
+        elif any(kw in desc_lower for kw in ["xss", "cross-site scripting", "dos", "denial of service"]):
             return Severity.MEDIUM
         else:
-            return Severity.LOW
+            # Unrecognised, not harmless.
+            return Severity.MEDIUM

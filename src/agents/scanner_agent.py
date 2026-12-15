@@ -6,8 +6,11 @@ the findings into a unified list.
 
 from __future__ import annotations
 
+import os
+import shutil
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+from typing import Any
 
 from src.core.diff_analyzer import DiffAnalyzer
 from src.core.models import FileChange, Finding, Severity
@@ -20,9 +23,6 @@ from src.utils.logger import get_logger
 # Scanner categories the code implements. Named here so callers can validate
 # against them rather than passing a name nothing recognises.
 KNOWN_SCANNERS = ("dependency", "sast", "secrets")
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 logger = get_logger(__name__)
 
@@ -67,12 +67,24 @@ class ScannerConfig:
             enabled=list(settings.scanner_list) or list(KNOWN_SCANNERS),
             severity_threshold=threshold,
             tool_paths={
-                "dependency": settings.pip_audit_path,
-                "sast": settings.semgrep_path,
-                "secrets": settings.gitleaks_path,
+                "dependency": cls._resolve_tool_path(settings.pip_audit_path),
+                "sast": cls._resolve_tool_path(settings.semgrep_path),
+                "secrets": cls._resolve_tool_path(settings.gitleaks_path),
             },
             semgrep_rulesets=[s.strip() for s in settings.semgrep_rulesets.split(",") if s.strip()],
         )
+
+    @staticmethod
+    def _resolve_tool_path(configured: str, project_root: Path | None = None) -> str:
+        """Resolve a scanner CLI from PATH or this checkout's virtualenv."""
+        resolved = shutil.which(configured)
+        if resolved:
+            return resolved
+        root = project_root or Path(__file__).resolve().parents[2]
+        candidate = root / ".venv" / "bin" / configured
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+        return configured
 
     def with_repository(self, repo_scanners: list[str] | None) -> ScannerConfig:
         """Narrow the enabled scanners to one repository's choice.
@@ -148,6 +160,7 @@ class ScannerAgent:
         self.repo_path = repo_path
         self.suppression_store = suppression_store
         self.apply_suppressions = apply_suppressions
+        self.errors: list[str] = []
         self.diff_analyzer = DiffAnalyzer(repo_path)
 
         # Initialize scanners
@@ -248,6 +261,7 @@ class ScannerAgent:
         """
         commit_hash = commit_info.get("hash", "")
         logger.info("Scanning commit", commit=commit_hash[:7])
+        self.errors = []
 
         # Convert dicts to FileChange objects
         file_changes = [FileChange(**f) for f in changed_files]
@@ -259,21 +273,15 @@ class ScannerAgent:
             try:
                 findings = await scanner.run(file_changes)
 
-                # Scanners have no commit hash to work with, so they build
-                # finding IDs from a placeholder and several findings in one
-                # file collide on the same ID. Stamp the real hash here and
-                # rebuild each ID so findings stay distinct.
                 for finding in findings:
                     finding.commit_hash = commit_hash
-                    finding.id = Finding.generate_id(
-                        scanner=finding.scanner,
-                        vuln_id=finding.vuln_id,
-                        file_path=finding.file_path,
-                        line_start=finding.line_start,
-                        commit_hash=commit_hash,
-                    )
+                    repository = commit_info.get("repository")
+                    if repository:
+                        finding.metadata["repository"] = repository
 
                 all_findings.extend(findings)
+                if scanner.last_error:
+                    self.errors.append(scanner.last_error)
 
                 logger.info(
                     "Scanner completed",
@@ -282,11 +290,15 @@ class ScannerAgent:
                 )
 
             except Exception as e:
+                message = f"{scanner.name()}: {type(e).__name__}: {e}"
+                self.errors.append(message)
                 logger.error(
                     "Scanner failed",
                     scanner=scanner.name(),
                     error=str(e),
                 )
+
+        self._assign_unique_ids(all_findings, commit_hash)
 
         if self.apply_suppressions and all_findings:
             kept = self.suppression_store.filter_findings(all_findings)
@@ -306,6 +318,51 @@ class ScannerAgent:
         )
 
         return all_findings
+
+    @staticmethod
+    def _assign_unique_ids(findings: list[Finding], commit_hash: str | None = None) -> None:
+        """Stamp stable IDs and disambiguate multiple occurrences at one line.
+
+        Only scanner rule identifiers and source columns are used as
+        occurrence hints. Secret values and code snippets never enter IDs.
+        """
+        groups: dict[str, list[Finding]] = {}
+        for finding in findings:
+            if commit_hash is not None:
+                finding.commit_hash = commit_hash
+            base_id = Finding.generate_id(
+                scanner=finding.scanner,
+                vuln_id=finding.vuln_id,
+                file_path=finding.file_path,
+                line_start=finding.line_start,
+                commit_hash=finding.commit_hash,
+            )
+            groups.setdefault(base_id, []).append(finding)
+
+        for base_id, occurrences in groups.items():
+            if len(occurrences) == 1:
+                occurrences[0].id = base_id
+                continue
+
+            duplicate_counts: dict[str, int] = {}
+            for finding in occurrences:
+                metadata = finding.metadata or {}
+                rule_id = metadata.get("rule_id") or metadata.get("check_id") or ""
+                start_column = (
+                    metadata.get("start_column") or metadata.get("start_col") or metadata.get("StartColumn") or 0
+                )
+                end_column = metadata.get("end_column") or metadata.get("end_col") or metadata.get("EndColumn") or 0
+                discriminator = f"{rule_id}:{start_column}:{end_column}"
+                ordinal = duplicate_counts.get(discriminator, 0)
+                duplicate_counts[discriminator] = ordinal + 1
+                finding.id = Finding.generate_id(
+                    scanner=finding.scanner,
+                    vuln_id=finding.vuln_id,
+                    file_path=finding.file_path,
+                    line_start=finding.line_start,
+                    commit_hash=finding.commit_hash,
+                    occurrence_id=f"{discriminator}:{ordinal}",
+                )
 
     async def scan_files(self, file_paths: list[str]) -> list[Finding]:
         """Scan specific files (not tied to a commit).
@@ -327,13 +384,23 @@ class ScannerAgent:
                         file_path=file_path,
                         change_type="modified",
                         file_content=file_content,
+                        file_extension=full_path.suffix.lower(),
                     )
                 )
 
         # Run scanners
+        self.errors = []
         all_findings: list[Finding] = []
         for scanner in self.scanners:
-            findings = await scanner.run(file_changes)
-            all_findings.extend(findings)
+            try:
+                findings = await scanner.run(file_changes)
+                all_findings.extend(findings)
+                if scanner.last_error:
+                    self.errors.append(scanner.last_error)
+            except Exception as error:
+                message = f"{scanner.name()}: {type(error).__name__}: {error}"
+                self.errors.append(message)
+                logger.error("Scanner failed during file verification", scanner=scanner.name(), error=str(error))
 
+        self._assign_unique_ids(all_findings)
         return all_findings

@@ -11,6 +11,7 @@ GitHub with the credentials already in the environment.
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -88,6 +89,31 @@ def _metrics_store() -> Any:
     return MetricsStore(db_path=Path(get_settings().metrics_db_path))
 
 
+@st.cache_resource(show_spinner=False)
+def _console_executor() -> ThreadPoolExecutor:
+    """Run scans outside Streamlit's request thread so the panel stays usable."""
+    return ThreadPoolExecutor(max_workers=2, thread_name_prefix="cra-console")
+
+
+def _show_task_status(key: str, label: str) -> Any | None:
+    future: Future | None = st.session_state.get(key)
+    if future is None:
+        return None
+    if not future.done():
+        st.info(f"{label}仍在后台执行；可以继续浏览其他页面，之后点刷新查看结果。")
+        st.button("刷新任务状态", key=f"{key}_refresh")
+        return None
+    try:
+        result = future.result()
+    except Exception as error:
+        st.error(f"{label}失败：{error}")
+    else:
+        st.session_state.pop(key, None)
+        return result
+    st.session_state.pop(key, None)
+    return None
+
+
 def _session(client: Any, work: Any) -> Any:
     """Run `work(client)` on a fresh event loop, then close the client.
 
@@ -121,6 +147,39 @@ def _session(client: Any, work: Any) -> Any:
                 asyncio.run(closer())
             except Exception as e:
                 logger.debug("Closing client failed", error=str(e))
+
+
+def _run_repo_scan(repo_name: str, branch: str) -> Any:
+    """Create thread-local clients and run one dashboard scan."""
+    from config.settings import get_settings
+    from src.services.repo_scanner import RepoScanner
+
+    settings = get_settings()
+    scanner_config = ScannerConfig.from_settings(settings)
+    configured = next((repo for repo in _watchlist().load() if repo.name == repo_name), None)
+    scanner_config = scanner_config.with_repository(configured.scanners if configured else None)
+    client = github_client()
+    scanner = RepoScanner(
+        workspace=Path("./repos"),
+        suppression_db=Path(settings.suppression_db_path),
+        github_client=client,
+        scanner_config=scanner_config,
+        metrics_store=_metrics_store(),
+    )
+    try:
+        return scanner.scan(repo_name, branch)
+    finally:
+        if client is not None:
+            asyncio.run(client.close())
+
+
+def _run_backfill(repo_path: Path, entries: list[dict[str, str]]) -> list[tuple[str, Any]]:
+    """Run the selected historical pipelines in a worker thread."""
+    from config.settings import get_settings
+    from src.services.pipeline import PipelineRunner
+
+    runner = PipelineRunner(get_settings())
+    return [(entry["commit"], runner.run_commit(repo_path, entry["commit"], entry["branch"])) for entry in entries]
 
 
 def _jira_configured() -> bool:
@@ -516,7 +575,9 @@ def _render_finding_row(row: Any) -> None:
     ticket_url = _ticket_url(row.ticket_key or "")
     status_bits = []
     if row.ticket_key:
-        status_bits.append(f"[{row.ticket_key}]({ticket_url})" if ticket_url else row.ticket_key)
+        # Keep the key as plain text in the expander label; Jira navigation is
+        # available as a button inside the expanded finding details.
+        status_bits.append(row.ticket_key)
     elif row.suppressed:
         status_bits.append("已抑制")
     else:
@@ -531,6 +592,7 @@ def _render_finding_row(row: Any) -> None:
         f"{row.file_path or '—'} · {' · '.join(status_bits)}"
     )
 
+    has_ticket_link = bool(row.ticket_key and ticket_url)
     with st.expander(label, expanded=False):
         cols = st.columns([2, 1])
         with cols[0]:
@@ -542,6 +604,14 @@ def _render_finding_row(row: Any) -> None:
                 st.markdown(f"**修复开始**　{format_time(row.fix_started_at)}")
 
         with cols[1]:
+            if has_ticket_link:
+                st.link_button(
+                    f"打开 {row.ticket_key}",
+                    ticket_url,
+                    key=f"jira_issue_{row.finding_id}",
+                    help=f"在 Jira 中打开 {row.ticket_key}",
+                    width="stretch",
+                )
             _render_finding_actions(row)
 
 
@@ -577,9 +647,10 @@ def _suppress_finding(row: Any) -> None:
             vuln_id=row.vuln_id,
             reason=reason,
             created_by="dashboard",
+            repository=row.repository or None,
         )
 
-    marked = store.suppress_findings_by_vuln(row.vuln_id, reason) if row.vuln_id else 0
+    marked = store.suppress_findings_by_vuln(row.vuln_id, reason, row.repository or None) if row.vuln_id else 0
     if not marked:
         # A finding with no vulnerability ID cannot be covered by a rule; mark
         # just this record so the panel reflects the decision.
@@ -596,9 +667,12 @@ def _unsuppress_finding(row: Any) -> None:
     rules = _watch_suppression_store()
 
     if row.vuln_id:
-        for existing in rules.get_suppressions_for_vuln(row.vuln_id):
-            rules.remove_suppression(existing.id)
-        store.unsuppress_findings_by_vuln(row.vuln_id)
+        existing_rules = rules.get_suppressions_for_vuln(row.vuln_id)
+        includes_global_rule = any(existing.repository is None for existing in existing_rules)
+        for existing in existing_rules:
+            if existing.repository is None or existing.repository == (row.repository or ""):
+                rules.remove_suppression(existing.id)
+        store.unsuppress_findings_by_vuln(row.vuln_id, None if includes_global_rule else row.repository or None)
     else:
         store.unsuppress_finding(row.finding_id)
 
@@ -632,6 +706,7 @@ def _render_actions() -> None:
     st.markdown("#### 立即扫描")
     st.caption(
         "只运行扫描器，不调用大模型、不建工单、不开 PR，通常几秒到几十秒返回。"
+        "扫描结果会写入数据库，可在「问题 / 工单 / PR」里看到。"
         "完整流水线（评估 + 建单 + 修复）请用下面的命令跑。"
     )
 
@@ -645,24 +720,9 @@ def _render_actions() -> None:
     branch = st.selectbox("分支", (target.branches if target else ["main"]), key="scan_branch")
 
     if st.button("开始扫描", type="primary"):
-        from config.settings import get_settings
-        from src.services.repo_scanner import RepoScanner
-
-        settings = get_settings()
-        # The repository's own scanner list wins over the global one, so what
-        # the 监控目标 table shows is what actually runs.
-        scanner_config = ScannerConfig.from_settings(settings).with_repository(target.scanners if target else None)
-        scanner = RepoScanner(
-            workspace=Path("./repos"),
-            suppression_db=Path(settings.suppression_db_path),
-            github_client=github_client(),
-            scanner_config=scanner_config,
-        )
-
-        st.caption(f"将使用扫描器：{'、'.join(scanner_config.enabled)}")
-        with st.spinner(f"正在克隆并扫描 {picked}…"):
-            outcome = scanner.scan(picked, branch)
-
+        st.session_state["console_scan_future"] = _console_executor().submit(_run_repo_scan, picked, branch)
+    outcome = _show_task_status("console_scan_future", f"{picked} 扫描")
+    if outcome is not None:
         if not outcome.ok:
             st.error(f"扫描失败：{outcome.error}")
         else:
@@ -684,6 +744,17 @@ def _render_actions() -> None:
                         if finding.get("code_snippet"):
                             st.code(finding["code_snippet"], language="text")
 
+            # Suppressed findings are recorded but not listed above, so say how
+            # many there were — otherwise a run that found three issues and
+            # suppressed two looks the same as one that found one.
+            if outcome.suppressed_count:
+                st.caption(f"另有 {outcome.suppressed_count} 个问题命中抑制规则，未在此列出，但已记入数据库。")
+        if outcome.scan_id:
+            st.caption("结果已写入数据库，可在「问题 / 工单 / PR」里查看。")
+
+    st.markdown("---")
+    _render_clone_repos()
+
     st.markdown("---")
     _render_backfill()
 
@@ -701,6 +772,62 @@ def _render_actions() -> None:
         language="bash",
     )
     st.caption("运行状态见终端输出；结果会写入仪表盘的数据库，刷新本页即可看到。")
+
+
+def _render_clone_repos() -> None:
+    """Clone the monitored repositories into the local workspace.
+
+    Scanning clones on demand, so this is not required to scan. It is here
+    because 补建工单 needs the commits to exist in a local clone before it can
+    re-run them, and pulling them all down once beats discovering that
+    repository by repository.
+
+    This replaces the GitHub page's version, which shelled out to a bare
+    `git clone` over the public URL. `RepoScanner.ensure_cloned` does the same
+    work with the App's installation token, so private repositories clone too.
+    """
+    repos = _watchlist().load()
+    st.markdown("#### 克隆仓库")
+    st.caption("把监控中的仓库克隆到本地工作区 `./repos`。已存在的会更新到所选分支的最新提交。")
+
+    if not repos:
+        st.info("先在「监控目标」里加一个仓库。")
+        return
+
+    targets = [r for r in repos if r.enabled] or list(repos)
+    if st.button("克隆全部仓库"):
+        from config.settings import get_settings
+        from src.services.repo_scanner import RepoScanner
+
+        settings = get_settings()
+        scanner = RepoScanner(
+            workspace=Path("./repos"),
+            suppression_db=Path(settings.suppression_db_path),
+            github_client=github_client(),
+        )
+
+        cloned: list[str] = []
+        failed: list[tuple[str, str]] = []
+
+        progress = st.progress(0.0, text="准备克隆…")
+        for done, repo in enumerate(targets, start=1):
+            progress.progress(done / len(targets), text=f"克隆 {repo.name}…")
+            branch = repo.branches[0] if repo.branches else "main"
+            try:
+                scanner.ensure_cloned(repo.owner, repo.repo, branch)
+                cloned.append(repo.name)
+            except RuntimeError as e:
+                # ensure_cloned raises with git's own last stderr line, which is
+                # the reason (missing repository, bad credentials, no network).
+                failed.append((repo.name, str(e)))
+        progress.empty()
+
+        if cloned:
+            st.success(f"已更新 {len(cloned)} 个仓库：" + "、".join(f"`{n}`" for n in cloned))
+        for name, reason in failed:
+            st.error(f"`{name}` 克隆失败：{reason}")
+        if not cloned and not failed:
+            st.info("没有需要克隆的仓库。")
 
 
 def _render_backfill() -> None:
@@ -776,19 +903,16 @@ def _render_backfill() -> None:
         return
 
     if st.button(f"重跑 {len(present)} 个提交并补建工单", type="primary", key="backfill_run"):
-        from src.services.pipeline import PipelineRunner
-
-        runner = PipelineRunner(settings)
-        for entry in present:
-            with st.spinner(f"处理 {entry['commit'][:7]}…（可能需要数分钟）"):
-                outcome = runner.run_commit(repo_path, entry["commit"], entry["branch"])
-
+        st.session_state["console_backfill_future"] = _console_executor().submit(_run_backfill, repo_path, present)
+    results = _show_task_status("console_backfill_future", "补建工单")
+    if results is not None:
+        for commit, outcome in results:
             if not outcome.ok:
-                st.error(f"`{entry['commit'][:7]}` 失败：{'；'.join(outcome.errors)[:300]}")
+                st.error(f"`{commit[:7]}` 失败：{'；'.join(outcome.errors)[:300]}")
                 continue
 
             st.success(
-                f"`{entry['commit'][:7]}` 完成 —— 问题 {outcome.findings} 条，"
+                f"`{commit[:7]}` 完成 —— 问题 {outcome.findings} 条，"
                 f"评估 {outcome.triaged} 条，工单 {outcome.tickets} 个"
                 + (f"，失败 {outcome.tickets_failed} 个" if outcome.tickets_failed else "")
             )

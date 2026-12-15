@@ -1,59 +1,16 @@
-global:
-  branches:
-  - main
-  - master
-  - develop
-  scanners:
-  - bandit
-  - semgrep
-  - trivy
-  - gitleaks
-  severity_threshold: medium
-  auto_create_tickets: true
-  auto_report_eu_vd: true
+# Monitored repositories. Written by the dashboard (控制台 → 监控目标); safe to
+# edit by hand. Per-repository `scanners` and `jira.project_key` are read back
+# and shown in the panel; the severity threshold is global (SEVERITY_THRESHOLD
+# in .env), not per repository.
 repositories:
 - name: abcde55555/firmware_scanner
   description: 固件扫描器（演示监控目标）
   enabled: true
   branches:
   - main
-  language: ''
   scanners:
   - dependency
   - sast
   - secrets
-  severity_threshold: medium
   jira:
     project_key: CRA
-scanner_config:
-  bandit:
-    confidence_threshold: medium
-    exclude_tests: true
-  semgrep:
-    rules:
-    - p/security-audit
-    - p/owasp-top-ten
-    - p/cwe-top-25
-  trivy:
-    scan_type: fs
-    scanners:
-    - vuln
-    - config
-    - secret
-  gitleaks:
-    allowlist_paths:
-    - '**/test/**'
-    - '**/*.test.*'
-notifications:
-  slack_webhook: ''
-  email: ''
-  github_comments: true
-eu_vd:
-  enabled: true
-  report_severities:
-  - critical
-  - high
-  deadlines:
-    exploited: 24
-    critical: 72
-    standard: 336
