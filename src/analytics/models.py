@@ -78,6 +78,7 @@ class FindingMetrics(BaseModel):
 
     finding_id: str = Field(description="Finding identifier")
     vuln_id: str | None = Field(default=None, description="CVE/CWE identifier")
+    repository: str = Field(default="", description="Repository owner/name")
     scanner: str = Field(description="Scanner that detected it")
     severity: str = Field(description="Severity level")
     file_path: str = Field(description="File where found")

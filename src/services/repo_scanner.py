@@ -272,6 +272,7 @@ class RepoScanner:
                         "timestamp": head.committed_datetime.isoformat(),
                         "branch": branch,
                         "parent_hash": head.parents[0].hexsha if head.parents else None,
+                        "repository": repo_name,
                     },
                     changed_files=[c.model_dump() for c in changes],
                 )
@@ -283,8 +284,10 @@ class RepoScanner:
 
             outcome.findings = [f.model_dump() for f in kept]
             outcome.suppressed_count = len(suppressed_ids)
+            if agent.errors:
+                outcome.error = "; ".join(agent.errors)
 
-            self._record(outcome, all_findings, suppressed_ids, started_at)
+            self._record(outcome, all_findings, suppressed_ids, started_at, errors=agent.errors)
 
         except Exception as e:
             outcome.error = f"{type(e).__name__}: {e}"
@@ -299,6 +302,7 @@ class RepoScanner:
         suppressed_ids: set[str],
         started_at: datetime,
         skip_reason: str | None = None,
+        errors: list[str] | None = None,
     ) -> None:
         """Write the run and its findings to the metrics database.
 
@@ -340,6 +344,7 @@ class RepoScanner:
                     suppressed_count=len(suppressed_ids),
                     severity_distribution=distribution,
                     scanners_used=sorted({f.scanner for f in findings if f.scanner}),
+                    errors=errors or [],
                     skip_reason=skip_reason,
                 )
             )
@@ -350,6 +355,7 @@ class RepoScanner:
                     FindingMetrics(
                         finding_id=finding.id,
                         vuln_id=finding.vuln_id,
+                        repository=str((finding.metadata or {}).get("repository", "")),
                         scanner=finding.scanner,
                         severity=str(getattr(finding.severity, "value", finding.severity)),
                         file_path=finding.file_path,

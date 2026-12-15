@@ -85,6 +85,7 @@ class MetricsStore:
                     finding_id TEXT PRIMARY KEY,
                     scan_id TEXT,
                     vuln_id TEXT,
+                    repository TEXT DEFAULT '',
                     scanner TEXT NOT NULL,
                     severity TEXT NOT NULL,
                     file_path TEXT NOT NULL,
@@ -103,6 +104,9 @@ class MetricsStore:
                     FOREIGN KEY (scan_id) REFERENCES scans(scan_id)
                 )
             """)
+            finding_columns = {row[1] for row in conn.execute("PRAGMA table_info(findings)")}
+            if "repository" not in finding_columns:
+                conn.execute("ALTER TABLE findings ADD COLUMN repository TEXT DEFAULT ''")
 
             # `commits` and `agent_metrics_snapshots` used to be created here.
             # Nothing ever wrote a row to either — the commit-level model
@@ -245,7 +249,7 @@ class MetricsStore:
     # Shared by both finding writers so the column list and the value tuple
     # cannot drift apart; the placeholder count is derived from the tuple.
     _FINDING_COLUMNS = (
-        "finding_id, scan_id, vuln_id, scanner, severity, file_path, "
+        "finding_id, scan_id, vuln_id, repository, scanner, severity, file_path, "
         "detected_at, triaged_at, ticket_created_at, ticket_key, "
         "fix_started_at, fix_completed_at, pr_url, "
         "suppressed, suppression_reason, "
@@ -259,6 +263,7 @@ class MetricsStore:
             metrics.finding_id,
             scan_id,
             metrics.vuln_id,
+            metrics.repository,
             metrics.scanner,
             metrics.severity,
             metrics.file_path,
@@ -414,7 +419,7 @@ class MetricsStore:
             )
             conn.commit()
 
-    def suppress_findings_by_vuln(self, vuln_id: str, reason: str) -> int:
+    def suppress_findings_by_vuln(self, vuln_id: str, reason: str, repository: str | None = None) -> int:
         """Mark every finding with a given vulnerability ID as suppressed.
 
         Suppression rules are stored per vulnerability, in a separate database
@@ -435,8 +440,9 @@ class MetricsStore:
 
         with sqlite3.connect(self.db_path) as conn:
             cursor = conn.execute(
-                "UPDATE findings SET suppressed = 1, suppression_reason = ? WHERE vuln_id = ?",
-                (reason, vuln_id),
+                "UPDATE findings SET suppressed = 1, suppression_reason = ? WHERE vuln_id = ? "
+                "AND (? IS NULL OR repository = ?)",
+                (reason, vuln_id, repository, repository),
             )
             conn.commit()
             return cursor.rowcount or 0
@@ -454,7 +460,7 @@ class MetricsStore:
             )
             conn.commit()
 
-    def unsuppress_findings_by_vuln(self, vuln_id: str) -> int:
+    def unsuppress_findings_by_vuln(self, vuln_id: str, repository: str | None = None) -> int:
         """Clear the suppressed mark from every finding with a vulnerability ID.
 
         The counterpart to suppress_findings_by_vuln, for when a Jira ticket is
@@ -471,8 +477,9 @@ class MetricsStore:
 
         with sqlite3.connect(self.db_path) as conn:
             cursor = conn.execute(
-                "UPDATE findings SET suppressed = 0, suppression_reason = NULL WHERE vuln_id = ?",
-                (vuln_id,),
+                "UPDATE findings SET suppressed = 0, suppression_reason = NULL WHERE vuln_id = ? "
+                "AND (? IS NULL OR repository = ?)",
+                (vuln_id, repository, repository),
             )
             conn.commit()
             return cursor.rowcount or 0
@@ -558,6 +565,7 @@ class MetricsStore:
         return FindingMetrics(
             finding_id=row["finding_id"],
             vuln_id=row["vuln_id"],
+            repository=row["repository"] if "repository" in row.keys() else "",
             scanner=row["scanner"],
             severity=row["severity"],
             file_path=row["file_path"],

@@ -62,11 +62,9 @@ class Settings(BaseSettings):
     jira_email: str = ""
     jira_api_token: str = ""
     jira_webhook_secret: str = ""
-    # Jira Cloud only sends an HMAC signature (X-Hub-Signature) if the webhook
-    # was registered that way; its default webhooks carry no signature. With
-    # this enabled a Jira webhook that does not sign its payload is rejected
-    # with 401, so leave it off until the Jira webhook is configured to sign.
-    jira_webhook_verify_signature: bool = False
+    # Compatibility setting. The endpoint always enforces HMAC; Jira must be
+    # configured to sign webhook requests regardless of this value.
+    jira_webhook_verify_signature: bool = True
     jira_issue_type: str = "Bug"
     jira_labels: str = "cra-agent,security,vulnerability"
     jira_component: str = "Security"
@@ -108,6 +106,7 @@ class Settings(BaseSettings):
     # -------------------------------------------------------------------------
     webhook_host: str = "0.0.0.0"  # noqa: S104 — container default, override via WEBHOOK_HOST
     webhook_port: int = 8080
+    control_api_token: str = ""
 
     # -------------------------------------------------------------------------
     # Fixer Agent
@@ -151,7 +150,7 @@ class Settings(BaseSettings):
     @property
     def github_enabled(self) -> bool:
         """Check if GitHub integration is configured."""
-        return bool(self.github_app_id and self.github_private_key_path.exists())
+        return bool(self.github_app_id and self.github_installation_id and self.github_private_key_path.exists())
 
     @property
     def github_private_key(self) -> str:

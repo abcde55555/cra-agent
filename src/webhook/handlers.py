@@ -250,6 +250,7 @@ class JiraWebhookHandler:
         try:
             issue = await self.jira_client.get_issue(event.issue_key)
             vuln_id = self._extract_vuln_id_from_issue(issue)
+            repository = self._extract_repository_from_issue(issue)
 
             if not vuln_id:
                 logger.warning("Could not extract vuln_id from issue", issue_key=event.issue_key)
@@ -261,6 +262,7 @@ class JiraWebhookHandler:
                 reason=f"Suppressed via Jira: {event.transition_name}",
                 jira_issue_key=event.issue_key,
                 created_by=event.user_name or "jira-webhook",
+                repository=repository,
             )
 
             # Reflect it on the findings already recorded. The suppression store
@@ -273,6 +275,7 @@ class JiraWebhookHandler:
                 marked = self.metrics_store.suppress_findings_by_vuln(
                     vuln_id,
                     f"Suppressed via Jira {event.issue_key}",
+                    repository=repository,
                 )
                 logger.info("Marked recorded findings as suppressed", vuln_id=vuln_id, findings=marked)
 
@@ -520,7 +523,9 @@ class JiraWebhookHandler:
         fields = issue.get("fields", {})
         labels = [str(label) for label in (fields.get("labels") or [])]
 
-        # A ticket the agent filed carries a label naming its finding.
+        # Legacy tickets carried the commit-scoped finding ID in this label.
+        # New tickets carry a stable fingerprint, so use their vuln label or
+        # description below instead of treating that fingerprint as a DB key.
         for label in labels:
             if label.startswith(FINDING_LABEL_PREFIX):
                 finding_id = label[len(FINDING_LABEL_PREFIX) :]
@@ -547,3 +552,21 @@ class JiraWebhookHandler:
                     return match.group(1)
 
         return None
+
+    @staticmethod
+    def _extract_repository_from_issue(issue: dict[str, Any]) -> str | None:
+        """Read the repository slug embedded in an agent-created ticket."""
+        import re
+
+        def flatten(value: Any) -> str:
+            if isinstance(value, str):
+                return value
+            if isinstance(value, dict):
+                return " ".join(flatten(item) for item in value.values())
+            if isinstance(value, list):
+                return " ".join(flatten(item) for item in value)
+            return ""
+
+        description = flatten((issue.get("fields") or {}).get("description"))
+        match = re.search(r"\*?Repository\*?:\s*([\w.-]+/[\w.-]+)", description)
+        return match.group(1) if match else None

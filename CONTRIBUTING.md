@@ -63,7 +63,7 @@ streamlit run src/dashboard/app.py
 - Follow [PEP 8](https://peps.python.org/pep-0008/) style guidelines
 - Use type hints for all function signatures
 - Write docstrings for all public functions and classes
-- Maximum line length: 100 characters
+- Maximum line length: 120 characters (the value enforced by Ruff in `pyproject.toml`)
 - Use `ruff` for linting and formatting
 
 ### Code Quality Tools

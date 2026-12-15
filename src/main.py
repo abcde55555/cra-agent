@@ -201,15 +201,9 @@ class CRAAgent:
         """Run the webhook server."""
         import uvicorn
 
-        from src.webhook.server import create_app
+        from src.webhook.server import build_app
 
-        app = create_app(
-            jira_client=self.jira_client,
-            llm_client=self.llm_client,
-            git_client=self.git_client,
-            suppression_store=self.suppression_store,
-            webhook_secret=self.settings.jira_webhook_secret,
-        )
+        app = build_app(self.settings)
 
         config = uvicorn.Config(
             app,
@@ -256,9 +250,8 @@ class CRAAgent:
         self._running = False
         self.git_monitor.stop()
 
-        # Close clients
-        await self.jira_client.close()
-        await self.llm_client.close()
+        # The orchestrator owns Jira, LLM, GitHub, and the selected finding sink.
+        await self.orchestrator.close()
 
         logger.info("CRA-AGENT shutdown complete")
 
@@ -324,6 +317,7 @@ class GitHubPollingAgent:
             repos_config_path=self.settings.github_repos_config,
             poll_interval_seconds=self.settings.git_poll_interval_seconds,
             scan_callback=self._handle_new_commit,
+            cursor_db_path=self.settings.metrics_db_path,
         )
 
         self._running = False
@@ -413,7 +407,7 @@ class GitHubPollingAgent:
         branch: str,
         commit: dict,
         repo_config: dict,
-    ) -> None:
+    ) -> bool:
         """Handle a new commit detected by the poller.
 
         Runs the pipeline every other mode runs — scan, triage, Jira tickets,
@@ -496,7 +490,7 @@ class GitHubPollingAgent:
                     )
                 )
                 logger.info("Nothing to scan", commit=commit_sha[:7], files=len(file_changes), reason=skip_reason)
-                return
+                return True
 
             # Something is about to be checked, so the badge can show progress.
             await self.github_client.set_commit_status(
@@ -547,6 +541,7 @@ class GitHubPollingAgent:
                 description=description[:140],
                 context="cra-agent/security",
             )
+            return not fatal
 
         except Exception as e:
             logger.error("Failed to process commit", commit=commit_sha[:7], error=str(e))
@@ -574,6 +569,7 @@ class GitHubPollingAgent:
                 description=f"Scan error: {str(e)[:100]}",
                 context="cra-agent/security",
             )
+            return False
 
     async def run(self) -> None:
         """Run the GitHub polling agent."""
@@ -687,6 +683,15 @@ def main() -> None:
     if args.once:
         settings = get_settings()
         sys.exit(run_once(args.once, Path(args.repo or settings.git_repo_path), args.branch))
+
+    if args.mode == "webhook":
+        import uvicorn
+
+        from src.webhook.server import build_app
+
+        settings = get_settings()
+        uvicorn.run(build_app(settings), host=settings.webhook_host, port=settings.webhook_port)
+        return
 
     if args.mode == "github":
         # GitHub API polling mode - no webhooks needed

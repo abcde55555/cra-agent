@@ -129,11 +129,14 @@ CRA-AGENT/
 | Config         | pydantic-settings + YAML            |
 | Testing        | pytest + pytest-asyncio             |
 
-## Quick Start (planned)
+## Quick Start
 
 ```bash
 # 1. Install dependencies
 pip install -e ".[dev]"
+# Install the Gitleaks CLI for the default secrets scanner
+# Gitleaks v8.30.1 requires Go 1.24.11 or newer.
+go install github.com/gitleaks/gitleaks/v8@v8.30.1
 
 # 2. Configure environment
 cp .env.example .env
@@ -160,8 +163,49 @@ uvicorn src.webhook.server:app --reload --port 8080
 1. `WebhookServer` receives Jira issue update event.
 2. `JiraHandler` parses the transition/comment.
 3. If **"Ignore / Known Issue"** → `SuppressionStore` adds a suppression rule.
-4. If **"Fix Required"** → `FixerAgent` generates and applies a fix, then opens a PR.
-5. `JiraAgent` updates the ticket with the fix status.
+4. If **"Fix Required"** → the event is recorded as not implemented; it does not claim to have started a fix.
+
+### GitHub Push / Pull Request Webhooks
+
+The standalone webhook server runs the scan pipeline without a polling agent:
+
+```bash
+uvicorn src.webhook.server:app --host 0.0.0.0 --port 8080
+# Equivalent CLI mode:
+python -m src.main --mode webhook
+```
+
+Configure `GITHUB_APP_ID`, `GITHUB_INSTALLATION_ID`, `GITHUB_PRIVATE_KEY_PATH`
+and `GITHUB_WEBHOOK_SECRET`, then set the GitHub App webhook URL to
+`https://YOUR_HOST/webhook/github`. Subscribe to **Push** and **Pull request**
+events. The App needs Contents read access, Commit statuses write access and
+Pull requests write access; automatic fixes on pushes also need Contents write
+access. Install the App on the repositories to scan. Set `CONTROL_API_TOKEN`
+to a long random value before exposing the manual scan, suppression, and job
+status endpoints.
+
+Signed deliveries are persisted in SQLite and receive HTTP 202 before the scan
+starts. GitHub delivery IDs make retries idempotent; interrupted jobs resume
+after restart and transient failures retry with backoff. Pushes scan each
+included commit; PR `opened`, `synchronize` and `reopened` events scan the entire
+PR file list, including fork PRs. Each run fetches the event SHA into an isolated
+temporary repository using the installation token. Repository scanner choices
+and Jira projects are read from `config/repos.yaml` when an entry exists.
+
+Both paths run scanning, suppression filtering, AI triage and Jira ticketing,
+and record results for the dashboard. Pushes may additionally run the existing
+auto-fixer; PR scans do not modify or push the source branch. Agent-generated
+fix branches are skipped to avoid a scan/fix loop. GitHub commit statuses move
+from `pending` to `success`, `failure` (findings), or `error` (failed/not scanned).
+PRs with findings also receive a result comment. Superseded PR-head events are
+skipped instead of scanning a newer diff under an older SHA. Use `GET /jobs/{id}`
+with `Authorization: Bearer $CONTROL_API_TOKEN` to inspect an accepted job.
+`POST /trigger/scan` accepts a repository, branch, and commit hash and queues a
+manual run; `POST /trigger/suppress` accepts an optional repository scope.
+
+Jira webhook requests must include an HMAC signature made with
+`JIRA_WEBHOOK_SECRET`; unsigned transition events are rejected. Configure the
+Jira webhook integration to sign its requests before enabling the endpoint.
 
 ## CRA Compliance Mapping
 
@@ -191,7 +235,7 @@ streamlit run src/dashboard/app.py
 
 Features:
 - Real-time vulnerability monitoring
-- EUVD auto-sync with countdown timer
+- EUVD integration settings (scheduled synchronization is not active)
 - Today's top 10 vulnerabilities report
 - Scan history and metrics
 - ROI tracking

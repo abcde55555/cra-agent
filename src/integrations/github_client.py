@@ -122,8 +122,8 @@ class GitHubClient:
     @property
     async def client(self) -> httpx.AsyncClient:
         """Get or create authenticated HTTP client."""
+        token = await self._get_installation_token()
         if self._client is None:
-            token = await self._get_installation_token()
             proxy = proxy_from_environment()
             self._client = httpx.AsyncClient(
                 base_url=self.api_url,
@@ -136,6 +136,10 @@ class GitHubClient:
                 proxy=proxy,
                 trust_env=not proxy,
             )
+        else:
+            # A standalone webhook server outlives installation tokens. Keep
+            # its pooled client authenticated after the cached token refreshes.
+            self._client.headers["Authorization"] = f"Bearer {token}"
         return self._client
 
     async def close(self) -> None:
@@ -196,6 +200,35 @@ class GitHubClient:
         # Parse the diff response
         commit_data = await self.get_commit(owner, repo, sha)
         return commit_data.get("files", [])
+
+    async def _file_pages(self, endpoint: str, nested: bool = False) -> list[dict[str, Any]]:
+        """Read every file page; GitHub caps commit/PR responses at 3,000 files."""
+        client = await self.client
+        files: list[dict[str, Any]] = []
+        for page in range(1, 31):
+            response = await client.get(endpoint, params={"per_page": 100, "page": page})
+            response.raise_for_status()
+            data = response.json()
+            batch = data.get("files", []) if nested else data
+            files.extend(batch)
+            if len(batch) < 100:
+                return files
+        raise RuntimeError("GitHub file list reached the 3,000-file limit; scan would be incomplete")
+
+    async def get_commit_files(self, owner: str, repo: str, sha: str) -> list[dict[str, Any]]:
+        """Return paginated changed files for a push commit."""
+        return await self._file_pages(f"/repos/{owner}/{repo}/commits/{sha}", nested=True)
+
+    async def get_pull_request(self, owner: str, repo: str, number: int) -> dict[str, Any]:
+        """Read the current PR head to reject stale event/file combinations."""
+        client = await self.client
+        response = await client.get(f"/repos/{owner}/{repo}/pulls/{number}")
+        response.raise_for_status()
+        return response.json()
+
+    async def get_pull_request_files(self, owner: str, repo: str, number: int) -> list[dict[str, Any]]:
+        """Return the entire PR file list, not just the head commit's diff."""
+        return await self._file_pages(f"/repos/{owner}/{repo}/pulls/{number}/files")
 
     async def get_file_content(self, owner: str, repo: str, path: str, ref: str = "main") -> str:
         """Get file content from repository.
@@ -366,6 +399,7 @@ class GitHubClient:
         repo: str,
         branch: str = "main",
         limit: int = 10,
+        page: int = 1,
     ) -> list[dict[str, Any]]:
         """List recent commits on a branch.
 
@@ -381,7 +415,7 @@ class GitHubClient:
         client = await self.client
         response = await client.get(
             f"/repos/{owner}/{repo}/commits",
-            params={"sha": branch, "per_page": limit},
+            params={"sha": branch, "per_page": min(limit, 100), "page": page},
         )
         response.raise_for_status()
         return response.json()

@@ -28,6 +28,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
+# Build the pinned Gitleaks CLI used by the default secrets scanner.
+FROM golang:1.27.2-alpine AS gitleaks-build
+RUN go install github.com/gitleaks/gitleaks/v8@v8.30.1
+
 # -----------------------------------------------------------------------------
 # Dependencies stage
 # -----------------------------------------------------------------------------
@@ -36,8 +40,12 @@ FROM base as dependencies
 # Copy dependency files
 COPY pyproject.toml README.md ./
 
-# Install Python dependencies
-RUN pip install --no-cache-dir -e ".[dev]"
+# Install runtime dependencies only; development tools stay out of the
+# production image. Scanner CLIs are declared as runtime dependencies because
+# the default pipeline invokes them directly.
+COPY src/ ./src/
+COPY --from=gitleaks-build /go/bin/gitleaks /usr/local/bin/gitleaks
+RUN pip install --no-cache-dir .
 
 # -----------------------------------------------------------------------------
 # Development stage
@@ -46,6 +54,8 @@ FROM dependencies as development
 
 # Copy source code
 COPY . .
+
+RUN pip install --no-cache-dir ".[dev]"
 
 # Create data directory
 RUN mkdir -p /app/data
@@ -66,6 +76,7 @@ FROM base as production
 # Copy only necessary files from dependencies stage
 COPY --from=dependencies /usr/local/lib/python3.11/site-packages /usr/local/lib/python3.11/site-packages
 COPY --from=dependencies /usr/local/bin /usr/local/bin
+COPY --from=gitleaks-build /go/bin/gitleaks /usr/local/bin/gitleaks
 
 # Copy application code
 COPY src/ ./src/

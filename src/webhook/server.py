@@ -9,8 +9,12 @@ Provides endpoints for:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
+import inspect
+import uuid
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI, HTTPException, Request
@@ -41,8 +45,11 @@ def create_app(
     github_client: GitHubClient | None = None,
     webhook_secret: str = "",
     github_webhook_secret: str = "",
-    verify_jira_signature: bool = False,
+    verify_jira_signature: bool = True,
     scan_callback: Any = None,
+    github_background_scans: bool = False,
+    job_store: Any = None,
+    control_api_token: str = "",
 ) -> FastAPI:
     """Create the FastAPI application.
 
@@ -56,18 +63,51 @@ def create_app(
         github_client: GitHub API client (optional).
         webhook_secret: Secret for Jira webhook signature validation.
         github_webhook_secret: Secret for GitHub webhook signature validation.
-        verify_jira_signature: Reject Jira webhooks whose signature does not
-            match. Only enable once the Jira webhook is registered to send
-            X-Hub-Signature, since Jira's default webhooks do not sign.
+        verify_jira_signature: Deprecated compatibility argument. Jira HMAC
+            validation is always enabled for security.
         scan_callback: Async function to call when scan is needed.
+        github_background_scans: Acknowledge push/PR deliveries before scanning.
 
     Returns:
         Configured FastAPI application.
     """
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        worker_task = None
+        stop_worker = asyncio.Event()
+        if (
+            github_background_scans
+            and job_store is not None
+            and github_handler is not None
+            and github_handler.scan_callback
+            and github_webhook_secret
+        ):
+            worker_task = asyncio.create_task(_run_job_worker(job_store, github_handler, stop_worker))
+            app.state.scan_worker_ready = True
+        else:
+            app.state.scan_worker_ready = False
+        try:
+            yield
+        finally:
+            stop_worker.set()
+            if worker_task:
+                await worker_task
+            for client in (github_client, jira_client, llm_client):
+                close = getattr(client, "close", None)
+                if close:
+                    try:
+                        result = close()
+                        if inspect.isawaitable(result):
+                            await result
+                    except Exception as error:
+                        logger.warning("Cannot close webhook client", error=str(error))
+
     app = FastAPI(
         title="CRA-AGENT Webhook Server",
         description="Webhook server for CRA compliance agent",
         version="0.1.0",
+        lifespan=lifespan,
     )
 
     # Initialize Jira webhook handler
@@ -145,6 +185,8 @@ def create_app(
     @app.get("/ready")
     async def readiness_check() -> dict[str, str]:
         """Readiness check endpoint."""
+        if github_background_scans and not app.state.scan_worker_ready:
+            raise HTTPException(status_code=503, detail="GitHub scan worker is not ready")
         return {"status": "ready"}
 
     # -------------------------------------------------------------------------
@@ -161,13 +203,12 @@ def create_app(
         - comment_created
         """
         try:
-            # Validate webhook signature when asked to. Off by default because
-            # a Jira webhook that does not sign its payload would otherwise be
-            # rejected outright.
-            if verify_jira_signature:
-                signature = request.headers.get("X-Hub-Signature", "")
-                if not await _validate_signature(request, signature, webhook_secret):
-                    raise HTTPException(status_code=401, detail="Invalid signature")
+            # Webhook endpoints are internet-facing inputs. Jira must be
+            # configured to send an HMAC signature; accepting unsigned
+            # transitions would let an unauthenticated caller add suppressions.
+            signature = request.headers.get("X-Hub-Signature", "")
+            if not await _validate_signature(request, signature, webhook_secret):
+                raise HTTPException(status_code=401, detail="Invalid or missing Jira webhook signature")
 
             # Parse webhook payload
             payload = await request.json()
@@ -231,11 +272,28 @@ def create_app(
             # Parse webhook payload
             payload = await request.json()
 
+            if event_type in ("push", "pull_request") and github_handler.scan_callback is None:
+                raise HTTPException(status_code=503, detail="GitHub scan callback is not configured")
+            if event_type in ("push", "pull_request") and not github_webhook_secret:
+                raise HTTPException(status_code=503, detail="GITHUB_WEBHOOK_SECRET is required for automatic scans")
+
             logger.info(
                 "Received GitHub webhook",
                 webhook_event=event_type,
                 delivery=delivery_id[:8] if delivery_id else "",
             )
+
+            if github_background_scans and event_type in ("push", "pull_request"):
+                if job_store is None or not delivery_id:
+                    raise HTTPException(
+                        status_code=503,
+                        detail="Durable scan queue or GitHub delivery id is unavailable",
+                    )
+                job = job_store.enqueue(delivery_id, event_type, payload)
+                return JSONResponse(
+                    status_code=202,
+                    content={"status": job["status"], "job_id": job["id"], "duplicate": job["duplicate"]},
+                )
 
             # Route to appropriate handler
             result = await github_handler.handle_event(event_type, payload)
@@ -260,51 +318,29 @@ def create_app(
 
     @app.post("/trigger/scan")
     async def trigger_scan(request: Request) -> JSONResponse:
-        """Reject a manual scan request, pointing at where scans can be started.
-
-        This endpoint does not scan and has no scan to hand off to. It used to
-        answer "202 accepted" with a "Manual scan triggered" log line while
-        doing nothing at all — a 202 tells the caller the work was queued, so
-        every caller was told a lie and no scan ever ran.
-
-        It cannot simply be implemented here: running a scan needs a scan
-        callback (the scanner service passes one to `create_app` via
-        `scan_callback`, main.py:317) and this server's own `build_app()` wires
-        none up, and the request body names a commit but no repository to
-        scan. Reporting the gap honestly is the smaller and safer change;
-        answering 501 says "this is not implemented" instead of pretending.
-
-        Request body (still validated, so callers get a precise error):
-        {
-            "commit_hash": "abc123...",
-            "branch": "main"
-        }
-        """
+        """Queue a scan for a repository commit (requires a control token)."""
         try:
+            _require_control_token(request, control_api_token)
             payload = await request.json()
             commit_hash = payload.get("commit_hash")
             branch = payload.get("branch", "main")
+            repository_name = payload.get("repository", "")
 
             if not commit_hash:
                 raise HTTPException(status_code=400, detail="commit_hash required")
-
-            logger.warning(
-                "Manual scan requested but not implemented",
-                commit=commit_hash[:7],
-                branch=branch,
-            )
-
-            return JSONResponse(
-                status_code=501,
-                content={
-                    "status": "not_implemented",
-                    "commit": commit_hash[:7],
-                    "detail": (
-                        "POST /trigger/scan does not run a scan. Start one from the "
-                        "dashboard's 控制台 → 操作 section, or run `python -m src.main`."
-                    ),
-                },
-            )
+            if not repository_name or "/" not in repository_name:
+                raise HTTPException(status_code=400, detail="repository must be owner/name")
+            if not job_store or not github_client or not github_handler or not github_handler.scan_callback:
+                raise HTTPException(status_code=503, detail="Durable GitHub scan queue is unavailable")
+            owner, repo_name = repository_name.split("/", 1)
+            synthetic = {
+                "ref": f"refs/heads/{branch}",
+                "after": commit_hash,
+                "commits": [{"id": commit_hash}],
+                "repository": {"full_name": repository_name, "name": repo_name, "owner": {"login": owner}},
+            }
+            job = job_store.enqueue(f"manual:{repository_name}:{commit_hash}:{uuid.uuid4()}", "push", synthetic)
+            return JSONResponse(status_code=202, content={"status": job["status"], "job_id": job["id"]})
 
         except HTTPException:
             raise
@@ -327,6 +363,7 @@ def create_app(
         }
         """
         try:
+            _require_control_token(request, control_api_token)
             payload = await request.json()
             vuln_id = payload.get("vuln_id")
             reason = payload.get("reason", "Manual suppression")
@@ -340,6 +377,7 @@ def create_app(
                 reason=reason,
                 jira_issue_key=jira_key,
                 created_by="manual",
+                repository=payload.get("repository"),
             )
 
             logger.info("Manual suppression added", vuln_id=vuln_id)
@@ -374,6 +412,16 @@ def create_app(
         }
 
         return JSONResponse(status_code=200, content=metrics)
+
+    @app.get("/jobs/{job_id}")
+    async def get_scan_job(job_id: str, request: Request) -> JSONResponse:
+        _require_control_token(request, control_api_token)
+        if job_store is None:
+            raise HTTPException(status_code=503, detail="Scan job queue is not configured")
+        job = job_store.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Scan job not found")
+        return JSONResponse(content=job)
 
     return app
 
@@ -415,6 +463,62 @@ async def _validate_signature(request: Request, signature: str, secret: str) -> 
     return True
 
 
+def _require_control_token(request: Request, configured_token: str) -> None:
+    """Protect endpoints that initiate work or change suppression state."""
+    if not configured_token:
+        raise HTTPException(status_code=503, detail="CONTROL_API_TOKEN is not configured")
+    supplied = request.headers.get("Authorization", "")
+    if not hmac.compare_digest(supplied, f"Bearer {configured_token}"):
+        raise HTTPException(status_code=401, detail="Invalid control token")
+
+
+def _contains_scan_error(value: Any) -> bool:
+    if isinstance(value, dict):
+        if value.get("status") == "error":
+            return True
+        return any(_contains_scan_error(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_contains_scan_error(item) for item in value)
+    return False
+
+
+async def _run_job_worker(job_store: Any, handler: GitHubWebhookHandler, stop: asyncio.Event) -> None:
+    """Consume durable jobs serially and retry transient failures with backoff."""
+    while not stop.is_set():
+        job = job_store.claim()
+        if job is None:
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=1.0)
+            except TimeoutError:
+                continue
+            break
+        try:
+            heartbeat = None
+            heartbeat = asyncio.create_task(_heartbeat_job(job_store, job["id"]))
+            result = await handler.handle_event(job["event_type"], job["payload"])
+            if _contains_scan_error(result):
+                raise RuntimeError(str(result)[:1800])
+            job_store.complete(job["id"], result)
+        except Exception as error:
+            job_store.fail(job["id"], job["attempts"], f"{type(error).__name__}: {error}")
+            logger.error("GitHub scan job failed", job_id=job["id"], attempt=job["attempts"], error=str(error))
+        finally:
+            if heartbeat is not None:
+                heartbeat.cancel()
+                try:
+                    await heartbeat
+                except asyncio.CancelledError:
+                    pass
+                except Exception as error:
+                    logger.warning("Scan job heartbeat failed", job_id=job["id"], error=str(error))
+
+
+async def _heartbeat_job(job_store: Any, job_id: str) -> None:
+    while True:
+        await asyncio.sleep(30)
+        job_store.heartbeat(job_id)
+
+
 def build_app(settings: Settings | None = None) -> FastAPI:
     """Build the webhook app from configuration.
 
@@ -436,14 +540,17 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     from src.integrations.jira_client import JiraClient
     from src.integrations.llm_client import LLMClient
     from src.scanners.suppression_store import SuppressionStore
+    from src.services.job_queue import ScanJobStore
 
     settings = settings or get_settings()
 
     api_key = settings.openai_api_key if settings.llm_provider == "openai" else settings.anthropic_api_key
 
     github_client = None
+    scan_callback = None
     if settings.github_enabled:
         from src.integrations.github_client import GitHubClient
+        from src.services.github_webhook_scan import GitHubWebhookScanner
 
         github_client = GitHubClient(
             app_id=settings.github_app_id,
@@ -451,6 +558,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             installation_id=settings.github_installation_id,
             api_url=settings.github_api_url,
         )
+        scan_callback = GitHubWebhookScanner(settings, github_client)
         logger.info("GitHub client enabled for webhook handling")
 
     return create_app(
@@ -475,6 +583,10 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         webhook_secret=settings.jira_webhook_secret,
         github_webhook_secret=settings.github_webhook_secret,
         verify_jira_signature=settings.jira_webhook_verify_signature,
+        scan_callback=scan_callback,
+        github_background_scans=bool(settings.github_enabled),
+        job_store=ScanJobStore(settings.metrics_db_path),
+        control_api_token=settings.control_api_token,
     )
 
 

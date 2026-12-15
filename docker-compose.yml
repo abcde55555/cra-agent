@@ -31,14 +31,25 @@ services:
       - LLM_PROVIDER=${LLM_PROVIDER:-openai}
       - LLM_MODEL=${LLM_MODEL:-gpt-4o}
       - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - GITHUB_API_URL=${GITHUB_API_URL:-https://api.github.com}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
       - JIRA_BASE_URL=${JIRA_BASE_URL}
       - JIRA_PROJECT_KEY=${JIRA_PROJECT_KEY:-CRA}
       - JIRA_EMAIL=${JIRA_EMAIL}
       - JIRA_API_TOKEN=${JIRA_API_TOKEN}
       - SUPPRESSION_DB_PATH=/app/data/suppressions.db
+      - METRICS_DB_PATH=/app/data/metrics.db
+      - GITHUB_APP_ID=${GITHUB_APP_ID:-}
+      - GITHUB_INSTALLATION_ID=${GITHUB_INSTALLATION_ID:-}
+      - GITHUB_PRIVATE_KEY_PATH=/app/secrets/cra-agent.private-key.pem
+      - GITHUB_WEBHOOK_SECRET=${GITHUB_WEBHOOK_SECRET:-}
+      - GITHUB_REPOS_CONFIG=/app/config/repos.yaml
+      - CONTROL_API_TOKEN=${CONTROL_API_TOKEN:-}
+      - JIRA_WEBHOOK_VERIFY_SIGNATURE=${JIRA_WEBHOOK_VERIFY_SIGNATURE:-true}
     volumes:
       - ./data:/app/data
+      - ./config:/app/config:ro
+      - ${GITHUB_PRIVATE_KEY_PATH:-./cra-agent.private-key.pem}:/app/secrets/cra-agent.private-key.pem:ro
       - ${GIT_REPO_PATH:-./target-repo}:/app/repo:ro
     restart: unless-stopped
     networks:
@@ -60,15 +71,26 @@ services:
       - JIRA_EMAIL=${JIRA_EMAIL}
       - JIRA_API_TOKEN=${JIRA_API_TOKEN}
       - JIRA_WEBHOOK_SECRET=${JIRA_WEBHOOK_SECRET}
+      - JIRA_WEBHOOK_VERIFY_SIGNATURE=${JIRA_WEBHOOK_VERIFY_SIGNATURE:-true}
       - LLM_PROVIDER=${LLM_PROVIDER:-openai}
       - LLM_MODEL=${LLM_MODEL:-gpt-4o}
       - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      - GITHUB_API_URL=${GITHUB_API_URL:-https://api.github.com}
       - SUPPRESSION_DB_PATH=/app/data/suppressions.db
+      - METRICS_DB_PATH=/app/data/metrics.db
+      - GITHUB_APP_ID=${GITHUB_APP_ID:-}
+      - GITHUB_INSTALLATION_ID=${GITHUB_INSTALLATION_ID:-}
+      - GITHUB_PRIVATE_KEY_PATH=/app/secrets/cra-agent.private-key.pem
+      - GITHUB_WEBHOOK_SECRET=${GITHUB_WEBHOOK_SECRET:-}
+      - GITHUB_REPOS_CONFIG=/app/config/repos.yaml
+      - CONTROL_API_TOKEN=${CONTROL_API_TOKEN:-}
     ports:
       - "8080:8080"
     volumes:
       - ./data:/app/data
-      - ${GIT_REPO_PATH:-./target-repo}:/app/repo:ro
+      - ./config:/app/config:ro
+      - ${GITHUB_PRIVATE_KEY_PATH:-./cra-agent.private-key.pem}:/app/secrets/cra-agent.private-key.pem:ro
     restart: unless-stopped
     networks:
       - cra-network
@@ -109,10 +131,12 @@ services:
     environment:
       - METRICS_DB_PATH=/app/data/metrics.db
       - SUPPRESSION_DB_PATH=/app/data/suppressions.db
+      - GITHUB_REPOS_CONFIG=/app/config/repos.yaml
     ports:
       - "8501:8501"
     volumes:
       - ./data:/app/data
+      - ./config:/app/config
     restart: unless-stopped
     networks:
       - cra-network

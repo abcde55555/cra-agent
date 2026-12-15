@@ -19,6 +19,7 @@ from src.utils.logger import get_logger
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from src.agents.scanner_agent import ScannerAgent
     from src.integrations.git_client import GitClient
     from src.integrations.llm_client import LLMClient
 
@@ -67,6 +68,7 @@ class FixerAgent:
         repo_path: Path,
         llm_client: LLMClient,
         git_client: GitClient,
+        scanner_agent: ScannerAgent | None = None,
         branch_prefix: str = "cra-agent/fix-",
     ) -> None:
         """Initialize the fixer agent.
@@ -80,6 +82,7 @@ class FixerAgent:
         self.repo_path = repo_path
         self.llm_client = llm_client
         self.git_client = git_client
+        self.scanner_agent = scanner_agent
         self.branch_prefix = branch_prefix
         logger.info("Fixer agent initialized")
 
@@ -104,6 +107,8 @@ class FixerAgent:
             file=finding.file_path,
         )
 
+        branch_name = f"{self.branch_prefix}{finding.id[:8]}"
+        patch_applied = False
         try:
             # Generate fix using LLM
             fix_result = await self._generate_fix(finding)
@@ -118,7 +123,6 @@ class FixerAgent:
                 )
 
             # Create branch and apply fix
-            branch_name = f"{self.branch_prefix}{finding.id[:8]}"
             await self.git_client.create_branch(branch_name)
 
             # Apply the fix. apply_fix reports whether it replaced anything, so
@@ -137,13 +141,46 @@ class FixerAgent:
                     success=False,
                     error="The generated fix did not match the code at the finding's location",
                 )
+            patch_applied = True
+
+            # A syntactically tidy patch is not proof that it resolved the
+            # issue. Re-run the configured scanners against the changed file
+            # before any commit or network write.
+            if self.scanner_agent:
+                remaining = await self.scanner_agent.scan_files([finding.file_path])
+                verification_failed = bool(self.scanner_agent.errors)
+                same_finding = any(
+                    item.scanner == finding.scanner
+                    and item.file_path == finding.file_path
+                    and (
+                        item.vuln_id == finding.vuln_id
+                        if finding.vuln_id
+                        else item.title.strip().lower() == finding.title.strip().lower()
+                    )
+                    for item in remaining
+                )
+                if verification_failed or same_finding:
+                    await self.git_client.discard_fix(self.git_client.default_branch, [finding.file_path])
+                    patch_applied = False
+                    reason = (
+                        "; ".join(self.scanner_agent.errors)
+                        if verification_failed
+                        else "the original finding is still present after the change"
+                    )
+                    return Action(
+                        action_type=ActionType.FIX,
+                        description=f"Fix verification failed for {finding.id}",
+                        details={"finding_id": finding.id, "branch": branch_name},
+                        success=False,
+                        error=reason,
+                    )
 
             # Commit the fix
             commit_message = f"fix: {finding.title}\n\nFixes: {finding.vuln_id or finding.id}"
             if jira_ticket:
                 commit_message += f"\nJira: {jira_ticket.key}"
 
-            await self.git_client.commit(commit_message)
+            await self.git_client.commit(commit_message, paths=[finding.file_path])
 
             # Push the branch and open a pull request. Both can fail without
             # the local edit having failed, so the action's success reflects
@@ -191,6 +228,11 @@ class FixerAgent:
             )
 
         except Exception as e:
+            if patch_applied:
+                try:
+                    await self.git_client.discard_fix(self.git_client.default_branch, [finding.file_path])
+                except Exception as cleanup_error:
+                    logger.error("Could not discard unverified fix", finding_id=finding.id, error=str(cleanup_error))
             logger.error("Fix failed", finding_id=finding.id, error=str(e))
             return Action(
                 action_type=ActionType.FIX,

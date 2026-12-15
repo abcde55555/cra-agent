@@ -245,7 +245,10 @@ class DependencyScanner(BaseScanner):
             if result.stdout:
                 audit_data = json.loads(result.stdout)
                 findings = self._parse_pip_audit_output(audit_data, file_change)
-            elif result.returncode != 0:
+            else:
+                self.last_error = (
+                    f"dependency: pip-audit produced no output for {file_change.file_path} (exit {result.returncode})"
+                )
                 logger.error(
                     "pip-audit produced no output",
                     file=file_change.file_path,
@@ -254,8 +257,10 @@ class DependencyScanner(BaseScanner):
                 )
 
         except subprocess.TimeoutExpired:
+            self.last_error = f"dependency: pip-audit timed out for {file_change.file_path}"
             logger.error("pip-audit timeout", file=file_change.file_path)
         except Exception as e:
+            self.last_error = f"dependency: {type(e).__name__}: {e} ({file_change.file_path})"
             logger.error("pip-audit failed", file=file_change.file_path, error=str(e))
 
         return findings

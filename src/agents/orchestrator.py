@@ -118,6 +118,7 @@ class CRAOrchestrator:
         jira_component: str = "Security",
         scanner_config: ScannerConfig | None = None,
         fixer_branch_prefix: str = "cra-agent/fix-",
+        auto_fix_enabled: bool = True,
     ) -> None:
         """Initialize the orchestrator.
 
@@ -142,6 +143,7 @@ class CRAOrchestrator:
             fixer_branch_prefix: Prefix for branches the fixer creates. Comes
                 from settings; FixerAgent has its own default that used to win
                 silently because nothing passed this through.
+            auto_fix_enabled: Whether this workflow may write and push fixes.
         """
         self.repo_path = repo_path
         self.llm_client = llm_client
@@ -149,6 +151,7 @@ class CRAOrchestrator:
         self.git_client = git_client
         self.suppression_store = suppression_store
         self.metrics_store = metrics_store
+        self.auto_fix_enabled = auto_fix_enabled
 
         # Initialize agents
         self.scanner_agent = ScannerAgent(
@@ -176,6 +179,7 @@ class CRAOrchestrator:
             repo_path=repo_path,
             llm_client=llm_client,
             git_client=git_client,
+            scanner_agent=self.scanner_agent,
             branch_prefix=fixer_branch_prefix,
         )
 
@@ -249,6 +253,7 @@ class CRAOrchestrator:
 
         return {
             "raw_findings": [f.model_dump() for f in raw_findings],
+            "errors": list(self.scanner_agent.errors),
             "scan_started_at": datetime.utcnow().isoformat(),
         }
 
@@ -358,6 +363,9 @@ class CRAOrchestrator:
         Returns:
             "triage" if there are findings, "end" otherwise.
         """
+        if state.get("errors"):
+            logger.error("Scanner errors make this run incomplete; skipping triage and auto-fix")
+            return "end"
         filtered_findings = state.get("filtered_findings", [])
         if not filtered_findings:
             logger.info("No findings to triage, ending workflow")
@@ -373,6 +381,9 @@ class CRAOrchestrator:
         Returns:
             "fix" if there are fixable findings, "end" otherwise.
         """
+        if not self.auto_fix_enabled:
+            return "end"
+
         from src.core.models import TriagedFinding
 
         triaged_findings = [TriagedFinding(**f) for f in state.get("triaged_findings", [])]
@@ -437,6 +448,11 @@ class CRAOrchestrator:
             triaged = {t.get("id"): t for t in (state.get("triaged_findings") or [])}
             tickets = state.get("jira_tickets") or []
             actions = state.get("actions") or []
+            ticket_errors = [
+                str(ticket.get("error") or "ticket creation failed")
+                for ticket in tickets
+                if ticket.get("key") == FAILED_TICKET_KEY
+            ]
 
             started_at = _parse_timestamp(state.get("scan_started_at")) or now
             completed_at = _parse_timestamp(state.get("scan_completed_at")) or now
@@ -458,7 +474,7 @@ class CRAOrchestrator:
                     suppressed_count=len(suppressed_ids),
                     severity_distribution=self._severity_distribution(raw_findings, triaged),
                     scanners_used=sorted({f.get("scanner") for f in raw_findings if f.get("scanner")}),
-                    errors=list(state.get("errors") or []),
+                    errors=[*list(state.get("errors") or []), *ticket_errors],
                 )
             )
 
@@ -472,6 +488,7 @@ class CRAOrchestrator:
                     FindingMetrics(
                         finding_id=finding_id,
                         vuln_id=finding.get("vuln_id"),
+                        repository=str((finding.get("metadata") or {}).get("repository", "")),
                         scanner=finding.get("scanner", ""),
                         severity=_severity_value(effective.get("severity")),
                         file_path=finding.get("file_path", ""),
@@ -484,13 +501,18 @@ class CRAOrchestrator:
                 )
 
             recorded_tickets = 0
+            ticket_by_finding: dict[str, dict[str, Any]] = {}
             for ticket in tickets:
                 key = ticket.get("key", "")
                 if not key or key == FAILED_TICKET_KEY or not ticket.get("finding_id"):
                     continue
+                # The list is Jira-first in dual-write mode; keep the historic
+                # Jira key as the dashboard's canonical ticket reference.
+                ticket_by_finding.setdefault(ticket["finding_id"], ticket)
+            for finding_id, ticket in ticket_by_finding.items():
                 self.metrics_store.update_finding_ticket(
-                    finding_id=ticket["finding_id"],
-                    ticket_key=key,
+                    finding_id=finding_id,
+                    ticket_key=ticket.get("key", ""),
                     ticket_created_at=_parse_timestamp(ticket.get("created_at")) or now,
                 )
                 recorded_tickets += 1
@@ -538,6 +560,13 @@ class CRAOrchestrator:
     # -------------------------------------------------------------------------
     # Public API
     # -------------------------------------------------------------------------
+
+    async def close(self) -> None:
+        """Release clients owned by a short-lived pipeline run."""
+        await self.jira_client.close()
+        await self.llm_client.close()
+        if self.git_client.github_client is not None:
+            await self.git_client.github_client.close()
 
     async def run(self, commit_info: dict[str, Any], changed_files: list[dict[str, Any]]) -> AgentState:
         """Run the full CRA compliance workflow.

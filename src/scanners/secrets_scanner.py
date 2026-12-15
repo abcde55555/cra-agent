@@ -158,8 +158,10 @@ class SecretsScanner(BaseScanner):
                     gitleaks_data = json.loads(result.stdout)
                     findings = self._parse_gitleaks_output(gitleaks_data, scannable_files)
                 except json.JSONDecodeError:
+                    self.last_error = "secrets: gitleaks returned invalid JSON"
                     logger.warning("Failed to parse gitleaks JSON output")
             elif result.returncode != 0:
+                self.last_error = f"secrets: gitleaks produced no output (exit {result.returncode})"
                 # gitleaks exits non-zero with an empty stdout on a fatal error
                 # (unreadable source, bad flags) — log it instead of reporting
                 # a clean scan.
@@ -170,8 +172,10 @@ class SecretsScanner(BaseScanner):
                 )
 
         except subprocess.TimeoutExpired:
+            self.last_error = "secrets: gitleaks timed out"
             logger.error("gitleaks timeout")
         except Exception as e:
+            self.last_error = f"secrets: {type(e).__name__}: {e}"
             logger.error("gitleaks failed", error=str(e))
 
         return findings
@@ -202,6 +206,8 @@ class SecretsScanner(BaseScanner):
             file_path = leak.get("File", "")
             line_number = leak.get("StartLine", 0)
             end_line = leak.get("EndLine", line_number)
+            start_column = leak.get("StartColumn", 0) or 0
+            end_column = leak.get("EndColumn", 0) or 0
             secret = leak.get("Secret", "")
             match = leak.get("Match", "")
 
@@ -236,6 +242,7 @@ class SecretsScanner(BaseScanner):
                     file_path=rel_path,
                     line_start=line_number,
                     commit_hash=commit_hash,
+                    occurrence_id=f"{start_column}:{end_column}" if start_column or end_column else None,
                 ),
                 scanner=self.name(),
                 vuln_id=rule_id,
@@ -250,6 +257,8 @@ class SecretsScanner(BaseScanner):
                     "rule_id": rule_id,
                     "secret_type": description,
                     "masked_secret": masked_secret,
+                    "start_column": start_column,
+                    "end_column": end_column,
                 },
                 commit_hash=commit_hash,
             )

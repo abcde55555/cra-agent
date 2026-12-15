@@ -8,10 +8,11 @@ Handles:
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from src.core.diff_analyzer import EXTENSION_TO_LANGUAGE
 from src.core.models import ChangeType, CommitInfo, FileChange
 from src.utils.logger import get_logger
 
@@ -33,7 +34,6 @@ class GitHubWebhookHandler:
         self,
         github_client: GitHubClient,
         webhook_secret: str = "",
-        repos_dir: Path | None = None,
         scan_callback: Any = None,
     ) -> None:
         """Initialize the GitHub webhook handler.
@@ -41,15 +41,12 @@ class GitHubWebhookHandler:
         Args:
             github_client: GitHub API client.
             webhook_secret: Webhook secret for signature verification.
-            repos_dir: Directory to clone repos into.
-            scan_callback: Async function to call when scan is needed.
+            scan_callback: Async function accepting owner, repo, commit_info,
+                file_changes and optional pull_request_number.
         """
         self.github_client = github_client
         self.webhook_secret = webhook_secret
-        self.repos_dir = repos_dir or Path("./repos")
         self.scan_callback = scan_callback
-
-        self.repos_dir.mkdir(parents=True, exist_ok=True)
 
         logger.info("GitHub webhook handler initialized")
 
@@ -142,366 +139,176 @@ class GitHubWebhookHandler:
 
         return {"status": "ok", "action": action}
 
-    async def _handle_push(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Handle push event (new commits).
+    async def _scan(
+        self,
+        owner: str,
+        repo: str,
+        commit_info: CommitInfo,
+        files: list[dict[str, Any]],
+        pull_request_number: int | None = None,
+    ) -> dict[str, Any]:
+        """Invoke the scan callback and publish its result on the event SHA."""
+        if self.scan_callback is None:
+            return {"status": "error", "error": "GitHub scan callback is not configured"}
 
-        Args:
-            payload: Webhook payload.
-
-        Returns:
-            Result dictionary.
-        """
-        # Extract push information
-        ref = payload.get("ref", "")
-        after = payload.get("after", "")
-        repository = payload.get("repository", {})
-        commits = payload.get("commits", [])
-        pusher = payload.get("pusher", {})
-
-        # Parse ref to get branch name
-        branch = ref.replace("refs/heads/", "") if ref.startswith("refs/heads/") else ref
-
-        repo_full_name = repository.get("full_name", "")
-        owner = repository.get("owner", {}).get("login", "")
-        repo_name = repository.get("name", "")
-
-        logger.info(
-            "Push event received",
-            repo=repo_full_name,
-            branch=branch,
-            commits=len(commits),
-            pusher=pusher.get("name", ""),
-        )
-
-        # Skip if this is a branch deletion
-        if after == "0" * 40:
-            logger.info("Branch deletion detected, skipping scan")
-            return {"status": "skipped", "reason": "branch_deleted"}
-
-        # Process each commit
-        results = []
-        for commit in commits:
-            commit_sha = commit.get("id", "")
-            commit_message = commit.get("message", "")
-            commit_author = commit.get("author", {})
-
-            # Build commit info. The field is `hash`/`short_hash` — there is no
-            # `sha` field, and because the model ignores unknown keys the old
-            # `sha=` was dropped silently while pydantic rejected the
-            # construction for the two missing required fields. That exception
-            # escaped handle_event and the server answered 500 to every push.
-            commit_info = CommitInfo(
-                hash=commit_sha,
-                short_hash=commit_sha[:7],
-                message=commit_message,
-                author=commit_author.get("name", ""),
-                author_email=commit_author.get("email", ""),
-                timestamp=datetime.fromisoformat(commit.get("timestamp", datetime.utcnow().isoformat())),
-                branch=branch,
-            )
-
-            # Get changed files from commit
-            added = commit.get("added", [])
-            modified = commit.get("modified", [])
-            removed = commit.get("removed", [])
-
-            file_changes: list[FileChange] = []
-
-            for file_path in added:
-                file_changes.append(
-                    FileChange(
-                        file_path=file_path,
-                        change_type=ChangeType.ADDED,
-                        file_extension=Path(file_path).suffix,
-                        language=self._detect_language(file_path),
-                    )
-                )
-
-            for file_path in modified:
-                file_changes.append(
-                    FileChange(
-                        file_path=file_path,
-                        change_type=ChangeType.MODIFIED,
-                        file_extension=Path(file_path).suffix,
-                        language=self._detect_language(file_path),
-                    )
-                )
-
-            for file_path in removed:
-                file_changes.append(
-                    FileChange(
-                        file_path=file_path,
-                        change_type=ChangeType.DELETED,
-                        file_extension=Path(file_path).suffix,
-                        language=self._detect_language(file_path),
-                    )
-                )
-
-            logger.info(
-                "Commit processed",
-                sha=commit_sha[:7],
-                files_changed=len(file_changes),
-            )
-
-            # Set pending status
+        sha = commit_info.hash
+        try:
             await self.github_client.set_commit_status(
                 owner=owner,
-                repo=repo_name,
-                sha=commit_sha,
+                repo=repo,
+                sha=sha,
                 state="pending",
                 description="CRA-AGENT scan in progress...",
                 context="cra-agent/security",
             )
+            changes = [
+                FileChange(
+                    file_path=f["filename"],
+                    change_type={
+                        "added": ChangeType.ADDED,
+                        "removed": ChangeType.DELETED,
+                        "renamed": ChangeType.RENAMED,
+                    }.get(f.get("status", "modified"), ChangeType.MODIFIED),
+                    old_path=f.get("previous_filename"),
+                    file_extension=Path(f["filename"]).suffix.lower(),
+                    language=EXTENSION_TO_LANGUAGE.get(Path(f["filename"]).suffix.lower(), "unknown"),
+                )
+                for f in files
+            ]
+            result = await self.scan_callback(
+                owner=owner,
+                repo=repo,
+                commit_info=commit_info.model_copy(update={"repository": f"{owner}/{repo}"}),
+                file_changes=changes,
+                pull_request_number=pull_request_number,
+            )
+            if result.get("errors"):
+                raise RuntimeError("; ".join(result["errors"]))
+            if result.get("skipped"):
+                await self.github_client.set_commit_status(
+                    owner=owner,
+                    repo=repo,
+                    sha=sha,
+                    state="error",
+                    description=f"Not scanned: {result.get('reason', 'skipped')}"[:140],
+                    context="cra-agent/security",
+                )
+                return {"status": "skipped", "reason": result.get("reason", "skipped")}
+            count = result["findings_count"]
+            await self.github_client.set_commit_status(
+                owner=owner,
+                repo=repo,
+                sha=sha,
+                state="failure" if count else "success",
+                description=f"Found {count} issues" if count else "No issues found",
+                context="cra-agent/security",
+            )
+            if pull_request_number is not None and count:
+                await self.github_client.create_issue_comment(
+                    owner=owner,
+                    repo=repo,
+                    issue_number=pull_request_number,
+                    body=f"## CRA-AGENT Security Scan Results\n\n"
+                    f"Commit `{sha[:7]}`: found **{count}** potential issues.\n\n"
+                    f"Created/reused {result.get('tickets', 0)} Jira tickets.",
+                )
+            return {"status": "scanned", "findings": count, **result}
+        except Exception as error:
+            return await self._scan_error(owner, repo, sha, error)
 
-            # Trigger scan callback if configured
-            if self.scan_callback and file_changes:
-                try:
-                    # Clone/update repo locally
-                    repo_path = self.github_client.clone_repo(
-                        owner=owner,
-                        repo=repo_name,
-                        target_dir=self.repos_dir,
-                        branch=branch,
-                    )
+    async def _scan_error(self, owner: str, repo: str, sha: str, error: Exception) -> dict[str, Any]:
+        """Clear pending after preparation or pipeline failures."""
+        logger.error("GitHub scan failed", commit=sha[:7], error=str(error))
+        try:
+            await self.github_client.set_commit_status(
+                owner=owner,
+                repo=repo,
+                sha=sha,
+                state="error",
+                description=f"Scan error: {str(error)}"[:140],
+                context="cra-agent/security",
+            )
+        except Exception as status_error:
+            logger.error("Cannot publish scan error", commit=sha[:7], error=str(status_error))
+        return {"status": "error", "error": str(error)}
 
-                    # Call scan callback
-                    scan_result = await self.scan_callback(
-                        repo_path=repo_path,
-                        commit_info=commit_info,
-                        file_changes=file_changes,
-                    )
-
-                    # Set success status
-                    findings_count = scan_result.get("findings_count", 0)
-                    await self.github_client.set_commit_status(
-                        owner=owner,
-                        repo=repo_name,
-                        sha=commit_sha,
-                        state="success" if findings_count == 0 else "failure",
-                        description=f"Found {findings_count} issues" if findings_count else "No issues found",
-                        context="cra-agent/security",
-                        target_url=scan_result.get("dashboard_url", ""),
-                    )
-
-                    results.append(
-                        {
-                            "commit": commit_sha[:7],
-                            "status": "scanned",
-                            "findings": findings_count,
-                        }
-                    )
-
-                except Exception as e:
-                    logger.error(
-                        "Scan failed for commit",
-                        commit=commit_sha[:7],
-                        error=str(e),
-                    )
-
-                    await self.github_client.set_commit_status(
-                        owner=owner,
-                        repo=repo_name,
-                        sha=commit_sha,
-                        state="error",
-                        description=f"Scan error: {str(e)[:100]}",
-                        context="cra-agent/security",
-                    )
-
-                    results.append(
-                        {
-                            "commit": commit_sha[:7],
-                            "status": "error",
-                            "error": str(e),
-                        }
-                    )
-
+    async def _handle_push(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Scan pushed commits using authoritative GitHub file lists."""
+        ref = payload.get("ref", "")
+        if payload.get("deleted") or payload.get("after") == "0" * 40:
+            return {"status": "skipped", "reason": "branch_deleted"}
+        if not ref.startswith("refs/heads/"):
+            return {"status": "ignored", "reason": "not_a_branch"}
+        if self.scan_callback is None:
+            return {"status": "error", "error": "GitHub scan callback is not configured"}
+        branch = ref.removeprefix("refs/heads/")
+        repository = payload["repository"]
+        owner = repository["owner"]["login"]
+        repo = repository["name"]
+        commits = payload.get("commits") or []
+        if not commits and payload.get("after"):
+            commits = [{"id": payload["after"]}]
+        results = []
+        for pushed in commits:
+            sha = pushed["id"]
+            try:
+                commit = await self.github_client.get_commit(owner, repo, sha)
+                author = commit.get("commit", {}).get("author") or {}
+                info = CommitInfo(
+                    hash=sha,
+                    short_hash=sha[:7],
+                    branch=branch,
+                    message=commit.get("commit", {}).get("message", ""),
+                    author=author.get("name", ""),
+                    author_email=author.get("email", ""),
+                    timestamp=datetime.fromisoformat(author.get("date") or datetime.now(UTC).isoformat()),
+                )
+                files = await self.github_client.get_commit_files(owner, repo, sha)
+                result = await self._scan(owner, repo, info, files)
+            except Exception as error:
+                result = await self._scan_error(owner, repo, sha, error)
+            results.append({"commit": sha[:7], **result})
         return {
             "status": "processed",
-            "repo": repo_full_name,
+            "repo": repository.get("full_name", f"{owner}/{repo}"),
             "branch": branch,
-            "commits_scanned": len(results),
+            "commits_scanned": sum(r["status"] == "scanned" for r in results),
             "results": results,
         }
 
     async def _handle_pull_request(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Handle pull request events.
-
-        Args:
-            payload: Webhook payload.
-
-        Returns:
-            Result dictionary.
-        """
+        """Scan all PR changes, including earlier commits and fork branches."""
         action = payload.get("action", "")
-        pr = payload.get("pull_request", {})
-        repository = payload.get("repository", {})
-
-        pr_number = pr.get("number", 0)
-        pr_title = pr.get("title", "")
-        head_sha = pr.get("head", {}).get("sha", "")
-        head_ref = pr.get("head", {}).get("ref", "")
-
-        owner = repository.get("owner", {}).get("login", "")
-        repo_name = repository.get("name", "")
-
-        logger.info(
-            "Pull request event",
-            action=action,
-            pr_number=pr_number,
-            title=pr_title[:50],
-        )
-
-        # Only process opened and synchronize events
         if action not in ("opened", "synchronize", "reopened"):
             return {"status": "ignored", "reason": f"action_{action}"}
-
-        # Set pending status
-        await self.github_client.set_commit_status(
-            owner=owner,
-            repo=repo_name,
-            sha=head_sha,
-            state="pending",
-            description="CRA-AGENT scanning PR changes...",
-            context="cra-agent/security",
-        )
-
-        # Get changed files in PR
+        if self.scan_callback is None:
+            return {"status": "error", "error": "GitHub scan callback is not configured"}
+        pr = payload["pull_request"]
+        repository = payload["repository"]
+        owner = repository["owner"]["login"]
+        repo = repository["name"]
+        sha = pr["head"]["sha"]
+        number = pr["number"]
         try:
-            files = await self.github_client.get_commit_diff(owner=owner, repo=repo_name, sha=head_sha)
-
-            file_changes: list[FileChange] = []
-            for f in files:
-                status = f.get("status", "modified")
-                change_type = {
-                    "added": ChangeType.ADDED,
-                    "modified": ChangeType.MODIFIED,
-                    "removed": ChangeType.DELETED,
-                    "renamed": ChangeType.RENAMED,
-                }.get(status, ChangeType.MODIFIED)
-
-                file_changes.append(
-                    FileChange(
-                        file_path=f.get("filename", ""),
-                        change_type=change_type,
-                        file_extension=Path(f.get("filename", "")).suffix,
-                        language=self._detect_language(f.get("filename", "")),
-                    )
-                )
-
-            # Trigger scan if callback configured
-            if self.scan_callback and file_changes:
-                repo_path = self.github_client.clone_repo(
-                    owner=owner,
-                    repo=repo_name,
-                    target_dir=self.repos_dir,
-                    branch=head_ref,
-                )
-
-                # Same field names as above: `hash`/`short_hash`, not `sha`.
-                commit_info = CommitInfo(
-                    hash=head_sha,
-                    short_hash=head_sha[:7],
-                    message=f"PR #{pr_number}: {pr_title}",
-                    author=pr.get("user", {}).get("login", ""),
-                    author_email="",
-                    timestamp=datetime.utcnow(),
-                    branch=head_ref,
-                )
-
-                scan_result = await self.scan_callback(
-                    repo_path=repo_path,
-                    commit_info=commit_info,
-                    file_changes=file_changes,
-                )
-
-                findings_count = scan_result.get("findings_count", 0)
-
-                # Set status
-                await self.github_client.set_commit_status(
-                    owner=owner,
-                    repo=repo_name,
-                    sha=head_sha,
-                    state="success" if findings_count == 0 else "failure",
-                    description=f"Found {findings_count} issues" if findings_count else "No issues found",
-                    context="cra-agent/security",
-                )
-
-                # Add comment to PR if findings
-                if findings_count > 0:
-                    comment = (
-                        f"## CRA-AGENT Security Scan Results\n\n"
-                        f"Found **{findings_count}** potential issues in this PR.\n\n"
-                        f"Check the [dashboard]({scan_result.get('dashboard_url', '')}) for details."
-                    )
-                    await self.github_client.create_issue_comment(
-                        owner=owner,
-                        repo=repo_name,
-                        issue_number=pr_number,
-                        body=comment,
-                    )
-
-                return {
-                    "status": "scanned",
-                    "pr_number": pr_number,
-                    "findings": findings_count,
-                }
-
-        except Exception as e:
-            logger.error("PR scan failed", pr_number=pr_number, error=str(e))
-
-            await self.github_client.set_commit_status(
-                owner=owner,
-                repo=repo_name,
-                sha=head_sha,
-                state="error",
-                description=f"Scan error: {str(e)[:100]}",
-                context="cra-agent/security",
+            current = await self.github_client.get_pull_request(owner, repo, number)
+            if current["head"]["sha"] != sha:
+                return {"status": "skipped", "reason": "superseded_pr_head", "pr_number": number}
+            files = await self.github_client.get_pull_request_files(owner, repo, number)
+            # Files belong to the current PR; detect movement during pagination
+            # rather than stamp a newer diff with the older event SHA.
+            current = await self.github_client.get_pull_request(owner, repo, number)
+            if current["head"]["sha"] != sha:
+                return {"status": "skipped", "reason": "superseded_pr_head", "pr_number": number}
+            info = CommitInfo(
+                hash=sha,
+                short_hash=sha[:7],
+                branch=pr["head"]["ref"],
+                message=f"PR #{number}: {pr.get('title', '')}",
+                author=pr.get("user", {}).get("login", ""),
+                author_email="",
+                timestamp=datetime.now(UTC),
             )
-
-            return {"status": "error", "error": str(e)}
-
-        return {"status": "no_files_to_scan"}
-
-    def _detect_language(self, file_path: str) -> str:
-        """Detect programming language from file extension.
-
-        Args:
-            file_path: Path to the file.
-
-        Returns:
-            Language name.
-        """
-        ext_map = {
-            ".py": "python",
-            ".js": "javascript",
-            ".ts": "typescript",
-            ".jsx": "javascript",
-            ".tsx": "typescript",
-            ".go": "go",
-            ".java": "java",
-            ".rb": "ruby",
-            ".php": "php",
-            ".rs": "rust",
-            ".c": "c",
-            ".cpp": "cpp",
-            ".h": "c",
-            ".hpp": "cpp",
-            ".cs": "csharp",
-            ".swift": "swift",
-            ".kt": "kotlin",
-            ".scala": "scala",
-            ".tf": "terraform",
-            ".yaml": "yaml",
-            ".yml": "yaml",
-            ".json": "json",
-            ".xml": "xml",
-            ".html": "html",
-            ".css": "css",
-            ".scss": "scss",
-            ".sh": "shell",
-            ".bash": "shell",
-            ".dockerfile": "dockerfile",
-        }
-
-        ext = Path(file_path).suffix.lower()
-        return ext_map.get(ext, "unknown")
+            result = await self._scan(owner, repo, info, files, number)
+            return {"pr_number": number, **result}
+        except Exception as error:
+            return await self._scan_error(owner, repo, sha, error)
